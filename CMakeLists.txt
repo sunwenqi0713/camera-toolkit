@@ -3,70 +3,47 @@
 # ==============================================================================
 cmake_minimum_required(VERSION 3.16)
 
-# 版本信息
-set(CK_VERSION_MAJOR 2)
-set(CK_VERSION_MINOR 0)
-set(CK_VERSION_PATCH 0)
-set(CK_VERSION "${CK_VERSION_MAJOR}.${CK_VERSION_MINOR}.${CK_VERSION_PATCH}")
-
-project(camera_toolkit 
-    VERSION ${CK_VERSION}
-    DESCRIPTION "Camera toolKit"
+project(camera_toolkit
+    VERSION 2.1.0
+    DESCRIPTION "Camera toolkit for V4L2 capture and H.264/RTP streaming"
     LANGUAGES CXX
 )
 
 # ==============================================================================
-# CMake选项
+# 选项
 # ==============================================================================
-option(DEBUG "Enable debug mode" OFF)
 option(BUILD_SHARED_LIBS "Build shared library" ON)
 option(BUILD_TOOL "Build camera_toolkit command-line tool" ON)
-option(BUILD_EXAMPLES "Build example programs" OFF)
 option(BUILD_TESTS "Build unit tests" OFF)
+option(BUILD_EXAMPLES "Build example consumer programs (in-tree)" OFF)
 
-# ==============================================================================
-# 编译器设置
-# ==============================================================================
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS OFF)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type")
+endif()
+set_property(CACHE CMAKE_BUILD_TYPE PROPERTY STRINGS Debug Release RelWithDebInfo MinSizeRel)
 
-# 导出编译命令(用于IDE和工具)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# Debug/Release配置
-if(DEBUG)
-    set(CMAKE_BUILD_TYPE Debug)
-    add_compile_definitions(DEBUG_MODE)
-    message(STATUS "Build type: Debug")
-else()
-    set(CMAKE_BUILD_TYPE Release)
-    message(STATUS "Build type: Release")
-endif()
-
-# 编译选项
-add_compile_options(-Wall -Wextra -Wpedantic)
-
-if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-    add_compile_options(-g -O0)
-else()
-    add_compile_options(-O2)
-endif()
+# ==============================================================================
+# 编译警告/标准：集中在 INTERFACE 目标，避免全局污染、跨编译器可移植
+# ==============================================================================
+# 仅构建期使用的内部目标：通过 $<BUILD_INTERFACE:> 链接，不导出、不安装
+add_library(camera_toolkit_warnings INTERFACE)
+target_compile_features(camera_toolkit_warnings INTERFACE cxx_std_17)
+target_compile_options(camera_toolkit_warnings INTERFACE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic>
+    $<$<CXX_COMPILER_ID:MSVC>:/W4>
+)
 
 # ==============================================================================
-# 查找依赖
+# 依赖
 # ==============================================================================
+find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
 
-# FFmpeg组件
-pkg_check_modules(AVCODEC REQUIRED libavcodec)
-pkg_check_modules(AVUTIL REQUIRED libavutil)
-pkg_check_modules(SWSCALE REQUIRED libswscale)
-
-message(STATUS "Found FFmpeg components:")
-message(STATUS "  libavcodec: ${AVCODEC_VERSION}")
-message(STATUS "  libavutil: ${AVUTIL_VERSION}")
-message(STATUS "  libswscale: ${SWSCALE_VERSION}")
+# FFmpeg：使用 IMPORTED target，属性随链接自动传播（include/lib/flags）
+pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavcodec libavutil libswscale)
+message(STATUS "Found FFmpeg via PkgConfig::FFMPEG (libavcodec ${FFMPEG_libavcodec_VERSION})")
 
 # ==============================================================================
 # 配置头文件
@@ -78,31 +55,34 @@ configure_file(
 )
 
 # ==============================================================================
-# 库源文件
+# camera_toolkit_core：核心/领域层（全部 header-only，可单独复用而不链接 FFmpeg）
+# ==============================================================================
+add_library(camera_toolkit_core INTERFACE)
+add_library(camera_toolkit::core ALIAS camera_toolkit_core)
+target_include_directories(camera_toolkit_core INTERFACE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
+    $<INSTALL_INTERFACE:include>
+)
+target_link_libraries(camera_toolkit_core INTERFACE Threads::Threads)
+target_compile_features(camera_toolkit_core INTERFACE cxx_std_17)
+# 导出名与 in-build 别名一致：find_package 后仍是 camera_toolkit::core（而非 ..::camera_toolkit_core）
+set_target_properties(camera_toolkit_core PROPERTIES EXPORT_NAME core)
+
+# ==============================================================================
+# camera_toolkit：基础设施层 + 应用层
 # ==============================================================================
 set(camera_toolkit_SOURCES
-    src/capture.cpp
-    src/convert.cpp
-    src/encoder.cpp
-    src/network.cpp
-    src/rtp_packer.cpp
-    src/timestamp.cpp
+    src/infra/v4l2_source.cpp
+    src/infra/swscale_converter.cpp
+    src/infra/ffmpeg_h264_encoder.cpp
+    src/infra/rtp_packetizer.cpp
+    src/infra/socket_transport.cpp
+    src/infra/bitmap_overlay.cpp
+    src/application/pipeline.cpp
+    src/application/pipeline_factory.cpp
 )
 
-set(camera_toolkit_HEADERS
-    include/camera_toolkit.h
-    include/camera_toolkit/common.h
-    include/camera_toolkit/capture.h
-    include/camera_toolkit/convert.h
-    include/camera_toolkit/encoder.h
-    include/camera_toolkit/network.h
-    include/camera_toolkit/rtp_packer.h
-    include/camera_toolkit/timestamp.h
-)
-
-# ==============================================================================
-# camera_toolkit库目标
-# ==============================================================================
 add_library(camera_toolkit ${camera_toolkit_SOURCES})
 add_library(camera_toolkit::camera_toolkit ALIAS camera_toolkit)
 
@@ -112,83 +92,59 @@ target_include_directories(camera_toolkit
         $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
         $<INSTALL_INTERFACE:include>
     PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src
-        ${AVCODEC_INCLUDE_DIRS}
-        ${AVUTIL_INCLUDE_DIRS}
-        ${SWSCALE_INCLUDE_DIRS}
+        ${CMAKE_CURRENT_SOURCE_DIR}/src   # 供 infra/*.cpp 引用内部 pixfmt.h
 )
+
+target_compile_features(camera_toolkit PUBLIC cxx_std_17)
 
 target_link_libraries(camera_toolkit
+    PUBLIC
+        camera_toolkit_core
     PRIVATE
-        ${AVCODEC_LIBRARIES}
-        ${AVUTIL_LIBRARIES}
-        ${SWSCALE_LIBRARIES}
+        PkgConfig::FFMPEG                              # FFmpeg 严格 PRIVATE，不泄漏给库使用方
+        $<BUILD_INTERFACE:camera_toolkit_warnings>     # 仅构建期，不进导出接口
 )
 
-target_link_directories(camera_toolkit
-    PRIVATE
-        ${AVCODEC_LIBRARY_DIRS}
-        ${AVUTIL_LIBRARY_DIRS}
-        ${SWSCALE_LIBRARY_DIRS}
-)
-
-# 设置库版本
 set_target_properties(camera_toolkit PROPERTIES
     VERSION ${PROJECT_VERSION}
-    SOVERSION ${CK_VERSION_MAJOR}
-    PUBLIC_HEADER "${camera_toolkit_HEADERS}"
+    SOVERSION ${PROJECT_VERSION_MAJOR}
 )
 
 # ==============================================================================
-# camera_toolkit命令行工具
+# 命令行工具
 # ==============================================================================
 if(BUILD_TOOL)
-    add_executable(camtool src/camera_toolkit.cpp)
-
-    target_link_libraries(camtool
-        PRIVATE
-            camera_toolkit
-    )
-
-    target_include_directories(camtool
-        PRIVATE
-            ${CMAKE_CURRENT_BINARY_DIR}/include
-    )
+    add_executable(camtool src/tool/camtool.cpp)
+    target_link_libraries(camtool PRIVATE camera_toolkit camera_toolkit_warnings)
 endif()
 
 # ==============================================================================
-# 安装配置
+# 安装
 # ==============================================================================
 include(GNUInstallDirs)
 
-# 安装库
-install(TARGETS camera_toolkit
+install(TARGETS camera_toolkit camera_toolkit_core
     EXPORT camera_toolkit-targets
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-    PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/camera_toolkit
 )
 
-# 安装主头文件
-install(FILES include/camera_toolkit.h
+# 安装整棵公共头文件树
+install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/include/
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    FILES_MATCHING PATTERN "*.h"
 )
-
-# 安装生成的配置头文件
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/include/camera_toolkit/config.h
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/camera_toolkit
 )
 
-# 安装camtool命令行工具
 if(BUILD_TOOL)
-    install(TARGETS camtool
-        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-    )
+    install(TARGETS camtool RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
 
 # ==============================================================================
-# CMake包配置 (用于find_package)
+# CMake 包配置（find_package）
 # ==============================================================================
 install(EXPORT camera_toolkit-targets
     FILE camera_toolkit-targets.cmake
@@ -197,42 +153,34 @@ install(EXPORT camera_toolkit-targets
 )
 
 include(CMakePackageConfigHelpers)
-
-# 生成版本文件
 write_basic_package_version_file(
     ${CMAKE_CURRENT_BINARY_DIR}/camera_toolkit-config-version.cmake
     VERSION ${PROJECT_VERSION}
     COMPATIBILITY SameMajorVersion
 )
-
-# 配置文件
 configure_package_config_file(
     ${CMAKE_CURRENT_SOURCE_DIR}/cmake/camera_toolkit-config.cmake.in
     ${CMAKE_CURRENT_BINARY_DIR}/camera_toolkit-config.cmake
     INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/camera_toolkit
 )
-
 install(FILES
     ${CMAKE_CURRENT_BINARY_DIR}/camera_toolkit-config.cmake
     ${CMAKE_CURRENT_BINARY_DIR}/camera_toolkit-config-version.cmake
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/camera_toolkit
 )
 
-# ==============================================================================
-# pkg-config文件
-# ==============================================================================
+# pkg-config
 configure_file(
     ${CMAKE_CURRENT_SOURCE_DIR}/cmake/camera_toolkit.pc.in
     ${CMAKE_CURRENT_BINARY_DIR}/camera_toolkit.pc
     @ONLY
 )
-
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/camera_toolkit.pc
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig
 )
 
 # ==============================================================================
-# 单元测试
+# 测试
 # ==============================================================================
 if(BUILD_TESTS)
     enable_testing()
@@ -240,16 +188,22 @@ if(BUILD_TESTS)
 endif()
 
 # ==============================================================================
-# 构建信息摘要
+# 示例（in-tree 复用 alias 目标；find_package 闭环见 examples/consumer/README.md）
+# ==============================================================================
+if(BUILD_EXAMPLES)
+    add_subdirectory(examples/consumer)
+endif()
+
+# ==============================================================================
+# 摘要
 # ==============================================================================
 message(STATUS "")
-message(STATUS "=== camera_toolkit Configuration Summary ===")
-message(STATUS "Version:         ${CK_VERSION}")
-message(STATUS "Platform:        ${PLAT}")
-message(STATUS "Build type:      ${CMAKE_BUILD_TYPE}")
-message(STATUS "Shared libs:     ${BUILD_SHARED_LIBS}")
-message(STATUS "Build tool:      ${BUILD_TOOL}")
-message(STATUS "Build tests:     ${BUILD_TESTS}")
-message(STATUS "Install prefix:  ${CMAKE_INSTALL_PREFIX}")
+message(STATUS "=== camera_toolkit ${PROJECT_VERSION} ===")
+message(STATUS "Build type:   ${CMAKE_BUILD_TYPE}")
+message(STATUS "Shared libs:  ${BUILD_SHARED_LIBS}")
+message(STATUS "Build tool:   ${BUILD_TOOL}")
+message(STATUS "Build tests:  ${BUILD_TESTS}")
+message(STATUS "Build examples: ${BUILD_EXAMPLES}")
+message(STATUS "Install:      ${CMAKE_INSTALL_PREFIX}")
 message(STATUS "====================================")
 message(STATUS "")

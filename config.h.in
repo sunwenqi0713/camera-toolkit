@@ -13,6 +13,6 @@ namespace camera_toolkit {
 /**
  * @brief 版本号字符串
  */
-inline constexpr std::string_view VERSION = "@CK_VERSION@";
+inline constexpr std::string_view VERSION = "@PROJECT_VERSION@";
 
 }  // namespace camera_toolkit

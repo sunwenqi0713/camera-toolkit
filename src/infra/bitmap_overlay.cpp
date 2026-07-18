@@ -1,13 +1,14 @@
 /**
- * @file Timestamp.cpp
- * @brief 时间戳绘制类实现
+ * @file bitmap_overlay.cpp
+ * @brief BitmapOverlay 的 PIMPL 实现（内置点阵字体时间戳叠加）
  */
-#include "camera_toolkit/timestamp.h"
+#include "camera_toolkit/infra/bitmap_overlay.h"
 
 #include <array>
 #include <cstring>
 #include <ctime>
-#include <iostream>
+
+#include "camera_toolkit/core/logger.h"
 
 namespace camera_toolkit {
 
@@ -538,67 +539,62 @@ int drawTextFull(unsigned char* image, unsigned int startX, unsigned int startY,
 }  // anonymous namespace
 
 /**
- * @brief Timestamp类的PIMPL实现
+ * @brief BitmapOverlay 的 PIMPL 实现
  */
-class Timestamp::Impl {
+class BitmapOverlay::Impl {
  public:
   /**
    * @brief 构造函数
-   * @param params 时间戳参数
+   * @param params 叠加参数
+   * @param clock  时钟抽象（当前显示串直接取墙钟，clock 为未来确定性测试预留）
    */
-  explicit Impl(const TimestampParams& params) : params_(params) {
+  Impl(const OverlayParams& params, std::shared_ptr<IClock> clock)
+      : params_(params), clock_(std::move(clock)) {
     initializeChars();
-    std::cout << "+++ Timestamp opened" << std::endl;
+    log::info("BitmapOverlay opened");
   }
 
   /**
    * @brief 析构函数
    */
-  ~Impl() { std::cout << "+++ Timestamp closed" << std::endl; }
+  ~Impl() { log::info("BitmapOverlay closed"); }
 
   /**
-   * @brief 在图像上绘制时间戳
-   * @param image 图像数据指针(YUV的Y平面)
+   * @brief 在帧的 Y 平面上原地绘制当前时间戳
+   * @param frame 目标帧（其 data() 视为 Y 平面）
+   * @return 成功返回 ok()；空帧返回 InvalidArgument
    */
-  void draw(uint8_t* image) {
-    time_t captureTime = time(nullptr);
+  Result<void> apply(FrameBuffer& frame) {
+    if (frame.data() == nullptr || frame.size() == 0) {
+      return makeError(ErrorCode::InvalidArgument, "empty frame");
+    }
+
+    // 显示串直接取墙钟；clock_ 注入为未来确定性测试预留
+    time_t captureTime = std::time(nullptr);
     char timestamp[64];
-    struct tm* tmTimestamp = localtime(&captureTime);
-    strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S (%Z)", tmTimestamp);
-    drawTextFull(image, params_.startX, params_.startY, params_.videoWidth, timestamp, params_.factor);
-  }
+    struct tm tmBuf;
+    // 使用 localtime_r（线程安全）替代非重入的 localtime
+    localtime_r(&captureTime, &tmBuf);
+    strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S (%Z)", &tmBuf);
 
-  /**
-   * @brief 在图像上绘制自定义文字
-   * @param image 图像数据指针
-   * @param text 要绘制的文字
-   */
-  void drawText(uint8_t* image, const char* text) {
-    drawTextFull(image, params_.startX, params_.startY, params_.videoWidth, text, params_.factor);
+    drawTextFull(frame.data(), params_.startX, params_.startY, params_.videoWidth, timestamp, params_.factor);
+    return ok();
   }
-
-  /**
-   * @brief 获取时间戳参数
-   * @return 时间戳参数引用
-   */
-  const TimestampParams& getParams() const { return params_; }
 
  private:
-  TimestampParams params_; /**< 时间戳参数 */
+  OverlayParams params_;          /**< 叠加参数 */
+  std::shared_ptr<IClock> clock_; /**< 时钟抽象（为未来确定性测试注入） */
 };
 
 // ============================================================================
 // 公共接口实现
 // ============================================================================
 
-Timestamp::Timestamp(const TimestampParams& params) : pImpl_(std::make_unique<Impl>(params)) {}
+BitmapOverlay::BitmapOverlay(const OverlayParams& params, std::shared_ptr<IClock> clock)
+    : impl_(std::make_unique<Impl>(params, std::move(clock))) {}
 
-Timestamp::~Timestamp() = default;
+BitmapOverlay::~BitmapOverlay() = default;
 
-void Timestamp::draw(uint8_t* image) { pImpl_->draw(image); }
-
-void Timestamp::drawText(uint8_t* image, const char* text) { pImpl_->drawText(image, text); }
-
-const TimestampParams& Timestamp::getParams() const { return pImpl_->getParams(); }
+Result<void> BitmapOverlay::apply(FrameBuffer& frame) { return impl_->apply(frame); }
 
 }  // namespace camera_toolkit

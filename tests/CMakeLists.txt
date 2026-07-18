@@ -8,45 +8,31 @@ FetchContent_Declare(
     GIT_REPOSITORY https://github.com/google/googletest.git
     GIT_TAG        v1.15.2
 )
-
-# 不安装 googletest，仅用于测试
 set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(googletest)
 
-# ==============================================================================
-# RTPPacker 测试
-# ==============================================================================
-add_executable(test_rtp_packer test_rtp_packer.cpp)
+include(GoogleTest)
 
-target_link_libraries(test_rtp_packer
-    PRIVATE
-        camera_toolkit
-        GTest::gtest_main
-)
+# 集成测试：链接完整库（含基础设施实现 + FFmpeg）。fakes 头位于 tests/ 下。
+function(add_ct_test name)
+    add_executable(${name} ${name}.cpp)
+    target_link_libraries(${name} PRIVATE camera_toolkit GTest::gtest_main)
+    target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    gtest_discover_tests(${name})   # 按 TEST() 粒度注册到 CTest
+endfunction()
 
-target_include_directories(test_rtp_packer
-    PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/../include
-        ${CMAKE_CURRENT_BINARY_DIR}/../include
-)
+# 核心原语测试：仅链接 header-only 的 camera_toolkit_core，不牵入 FFmpeg，
+# 印证"核心/领域层可脱离基础设施独立测试"的分层主张。
+function(add_core_test name)
+    add_executable(${name} ${name}.cpp)
+    target_link_libraries(${name} PRIVATE camera_toolkit_core GTest::gtest_main)
+    gtest_discover_tests(${name})
+endfunction()
 
-add_test(NAME RTPPackerTests COMMAND test_rtp_packer)
+add_ct_test(test_rtp_packetizer)
+add_ct_test(test_bitmap_overlay)
+add_ct_test(test_pipeline)
 
-# ==============================================================================
-# Timestamp 测试
-# ==============================================================================
-add_executable(test_timestamp test_timestamp.cpp)
-
-target_link_libraries(test_timestamp
-    PRIVATE
-        camera_toolkit
-        GTest::gtest_main
-)
-
-target_include_directories(test_timestamp
-    PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/../include
-        ${CMAKE_CURRENT_BINARY_DIR}/../include
-)
-
-add_test(NAME TimestampTests COMMAND test_timestamp)
+add_core_test(test_bounded_queue)
+add_core_test(test_frame_pool)
+add_core_test(test_retry)

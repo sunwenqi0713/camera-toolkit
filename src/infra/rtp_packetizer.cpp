@@ -1,16 +1,21 @@
 /**
- * @file rtp_packer.cpp
- * @brief RTP打包器类实现
+ * @file rtp_packetizer.cpp
+ * @brief RtpPacketizer 类实现（H264 NAL → RTP FU-A 打包）
+ *
+ * 从旧 rtp_packer.cpp 迁移而来，保持 FU-A 分片数学与越界校验一致，
+ * 但修正三处真实缺陷：
+ *  1. 输入不再别名调用方裸指针，改为内部拥有型缓冲区（消除悬垂指针）。
+ *  2. 输出改为拥有型 Packet（自 scratch 缓冲区拷出），并携带 RTP marker 位。
+ *  3. 时间戳来源改为注入的 IClock（消除墙钟抖动，可确定性测试）。
  */
-#include "camera_toolkit/rtp_packer.h"
+#include "camera_toolkit/infra/rtp_packetizer.h"
 
 #include <arpa/inet.h>
-#include <sys/time.h>
 
 #include <cstring>
 #include <vector>
 
-#include "log.h"
+#include "camera_toolkit/core/logger.h"
 
 namespace camera_toolkit {
 
@@ -78,22 +83,12 @@ struct FUHeader {
  */
 struct NALU {
   int startCodeLen = 0; /**< 起始码长度 */
-  char* data = nullptr; /**< 数据指针 */
+  char* data = nullptr; /**< 数据指针（指向内部拥有型缓冲区内部） */
   int len = 0;          /**< 数据长度 */
   int forbiddenBit = 0; /**< 禁止位 */
   int nalRefIdc = 0;    /**< nal_ref_idc */
   int nalUnitType = 0;  /**< NAL单元类型 */
 };
-
-/**
- * @brief 获取当前毫秒时间
- * @return 当前毫秒时间戳
- */
-uint32_t getCurrentMillisec() {
-  struct timeval tv;
-  gettimeofday(&tv, nullptr);
-  return static_cast<uint32_t>(tv.tv_sec * 1000 + tv.tv_usec / 1000);
-}
 
 /**
  * @brief 检查是否为4字节起始码
@@ -112,34 +107,40 @@ bool isStartCode3(const char* buf) { return buf[0] == 0 && buf[1] == 0 && buf[2]
 }  // anonymous namespace
 
 /**
- * @brief RTPPacker类的PIMPL实现
+ * @brief RtpPacketizer类的PIMPL实现
  */
-class RTPPacker::Impl {
+class RtpPacketizer::Impl {
  public:
   /**
    * @brief 构造函数
    * @param params 打包器参数
+   * @param clock  注入时钟（用于计算 RTP 时间戳）
    */
-  explicit Impl(const RTPPackerParams& params) : params_(params) {
+  Impl(const PacketizerParams& params, std::shared_ptr<IClock> clock)
+      : params_(params), clock_(std::move(clock)) {
     outBuffer_.resize(MAX_OUTBUF_SIZE);
-    tsStartMillisec_ = getCurrentMillisec();
+    // 行为变化：时间戳来源改为注入时钟，构造期捕获起始时刻。
+    startMillis_ = clock_->nowMillis();
 
-    log::info("RTPPacker opened");
+    log::info("RtpPacketizer opened");
   }
 
   /**
    * @brief 析构函数
    */
-  ~Impl() { log::info("RTPPacker closed"); }
+  ~Impl() { log::info("RtpPacketizer closed"); }
 
   /**
-   * @brief 放入待打包的NAL单元
-   * @param input 包含一个或多个NAL单元的缓冲区
+   * @brief 提交待打包的编码帧（含一个或多个 NAL 单元）
+   * @param frame 编码帧
+   *
+   * 行为变化：拷贝 frame.data 到内部拥有型缓冲区，杜绝旧代码保存调用方裸指针
+   * 导致的悬垂指针问题；随后所有 NAL 解析均基于内部缓冲区进行。
    */
-  void put(const Buffer& input) {
-    inBuffer_ = static_cast<char*>(input.data);
-    nextNaluPtr_ = inBuffer_;
-    inBufferSize_ = input.size;
+  void submit(const EncodedFrame& frame) {
+    inBuffer_.assign(frame.data.begin(), frame.data.end());
+    nextNaluPtr_ = reinterpret_cast<char*>(inBuffer_.data());
+    inBufferSize_ = static_cast<int>(inBuffer_.size());
     fuCounter_ = 0;
     lastFuSize_ = 0;
     fuIndex_ = 0;
@@ -149,10 +150,12 @@ class RTPPacker::Impl {
 
   /**
    * @brief 获取下一个RTP包
-   * @return 包含RTP包的Buffer，无更多包时返回nullopt
-   * @throws PackException 缓冲区溢出或越界时抛出
+   * @return 拥有型 Packet；当前帧处理完毕返回 nullopt
+   *
+   * 行为变化：越界/溢出不再抛 PackException，改为记录错误日志并返回 nullopt
+   * （流水线视作“本帧无更多包”），并标记本帧结束以防后续继续取包。
    */
-  std::optional<Buffer> get() {
+  std::optional<Packet> next() {
     if (inBufferComplete_) {
       return std::nullopt;
     }
@@ -173,7 +176,7 @@ class RTPPacker::Impl {
       }
 
       rtpHdr->seqNo = htons(seqNum_++);
-      tsCurrentSample_ = static_cast<uint32_t>((getCurrentMillisec() - tsStartMillisec_) * 90.0);
+      tsCurrentSample_ = static_cast<uint32_t>((clock_->nowMillis() - startMillis_) * 90);
       rtpHdr->timestamp = htonl(tsCurrentSample_);
 
       if (nalu_.len <= params_.maxPacketLength) {
@@ -193,13 +196,21 @@ class RTPPacker::Impl {
     }
   }
 
-  /**
-   * @brief 获取打包器参数
-   * @return 打包器参数引用
-   */
-  const RTPPackerParams& getParams() const { return params_; }
-
  private:
+  /**
+   * @brief 从 scratch 输出缓冲区拷出拥有型 Packet
+   * @param outBuf 输出缓冲区起始
+   * @param outSize 包长度
+   * @param marker RTP marker 位
+   */
+  Packet makePacket(const char* outBuf, int outSize, bool marker) {
+    Packet pkt;
+    const auto* begin = reinterpret_cast<const uint8_t*>(outBuf);
+    pkt.data.assign(begin, begin + outSize);
+    pkt.marker = marker;
+    return pkt;
+  }
+
   /**
    * @brief 填充FU-A指示符和头部
    * @param buf 写入位置指针（指向RTP头之后）
@@ -222,7 +233,7 @@ class RTPPacker::Impl {
   /**
    * @brief 打包单个完整NALU（无需分片）
    */
-  Buffer packSingleNAL(char* outBuf, RTPHeader* rtpHdr) {
+  std::optional<Packet> packSingleNAL(char* outBuf, RTPHeader* rtpHdr) {
     rtpHdr->marker = 1;
 
     auto* naluHdr = reinterpret_cast<NALUHeader*>(outBuf + RTP_HEADER_SIZE);
@@ -232,19 +243,22 @@ class RTPPacker::Impl {
 
     int outSize = nalu_.len + RTP_HEADER_SIZE;
     if (outSize > MAX_OUTBUF_SIZE) {
-      throw PackException("RTP output buffer overflow (single NALU, size=" + std::to_string(outSize) + ")");
+      // 行为变化：不再抛异常，记录错误并停止本帧输出。
+      log::error("RTP output buffer overflow (single NALU, size=" + std::to_string(outSize) + ")");
+      inBufferComplete_ = true;
+      return std::nullopt;
     }
 
     // nalu_.data[0] 是NALU头字节，已写入naluHdr，跳过
     std::memcpy(outBuf + SINGLE_NALU_PAYLOAD_OFFSET, nalu_.data + 1, nalu_.len - 1);
     naluComplete_ = true;
-    return Buffer(outBuf, outSize);
+    return makePacket(outBuf, outSize, /*marker=*/true);
   }
 
   /**
    * @brief 打包FU-A第一个分片
    */
-  Buffer packFirstFU(char* outBuf, RTPHeader* rtpHdr) {
+  std::optional<Packet> packFirstFU(char* outBuf, RTPHeader* rtpHdr) {
     // 计算分片数量
     if (nalu_.len % params_.maxPacketLength == 0) {
       fuCounter_ = nalu_.len / params_.maxPacketLength - 1;
@@ -260,28 +274,37 @@ class RTPPacker::Impl {
 
     int outSize = params_.maxPacketLength + FU_HEADERS_SIZE;
     if (outSize > MAX_OUTBUF_SIZE) {
-      throw PackException("RTP output buffer overflow (first FU-A, size=" + std::to_string(outSize) + ")");
+      // 行为变化：不再抛异常，记录错误并停止本帧输出。
+      log::error("RTP output buffer overflow (first FU-A, size=" + std::to_string(outSize) + ")");
+      inBufferComplete_ = true;
+      return std::nullopt;
     }
 
     // 第一个分片跳过NALU头字节，从data[1]开始
     std::memcpy(outBuf + FU_HEADERS_SIZE, nalu_.data + 1, params_.maxPacketLength);
     naluComplete_ = false;
     fuIndex_++;
-    return Buffer(outBuf, outSize);
+    return makePacket(outBuf, outSize, /*marker=*/false);
   }
 
   /**
    * @brief 打包FU-A最后一个分片
    */
-  Buffer packLastFU(char* outBuf, RTPHeader* rtpHdr) {
+  std::optional<Packet> packLastFU(char* outBuf, RTPHeader* rtpHdr) {
     if (lastFuSize_ < 1) {
-      throw PackException("Invalid last FU-A size: " + std::to_string(lastFuSize_));
+      // 行为变化：不再抛异常，记录错误并停止本帧输出。
+      log::error("Invalid last FU-A size: " + std::to_string(lastFuSize_));
+      inBufferComplete_ = true;
+      return std::nullopt;
     }
 
     // 校验偏移不越界
     int payloadOffset = fuIndex_ * params_.maxPacketLength;
     if (payloadOffset + lastFuSize_ - 1 > nalu_.len - 1) {
-      throw PackException("FU-A last fragment out of bounds (offset=" + std::to_string(payloadOffset) + ")");
+      // 行为变化：不再抛异常，记录错误并停止本帧输出。
+      log::error("FU-A last fragment out of bounds (offset=" + std::to_string(payloadOffset) + ")");
+      inBufferComplete_ = true;
+      return std::nullopt;
     }
 
     rtpHdr->marker = 1;
@@ -289,23 +312,28 @@ class RTPPacker::Impl {
 
     int outSize = lastFuSize_ - 1 + FU_HEADERS_SIZE;
     if (outSize > MAX_OUTBUF_SIZE) {
-      throw PackException("RTP output buffer overflow (last FU-A, size=" + std::to_string(outSize) + ")");
+      log::error("RTP output buffer overflow (last FU-A, size=" + std::to_string(outSize) + ")");
+      inBufferComplete_ = true;
+      return std::nullopt;
     }
 
     std::memcpy(outBuf + FU_HEADERS_SIZE, nalu_.data + 1 + payloadOffset, lastFuSize_ - 1);
     naluComplete_ = true;
     fuIndex_ = 0;
-    return Buffer(outBuf, outSize);
+    return makePacket(outBuf, outSize, /*marker=*/true);
   }
 
   /**
    * @brief 打包FU-A中间分片
    */
-  Buffer packMiddleFU(char* outBuf, RTPHeader* rtpHdr) {
+  std::optional<Packet> packMiddleFU(char* outBuf, RTPHeader* rtpHdr) {
     // 校验偏移不越界
     int payloadOffset = fuIndex_ * params_.maxPacketLength;
     if (payloadOffset + params_.maxPacketLength > nalu_.len - 1) {
-      throw PackException("FU-A middle fragment out of bounds (offset=" + std::to_string(payloadOffset) + ")");
+      // 行为变化：不再抛异常，记录错误并停止本帧输出。
+      log::error("FU-A middle fragment out of bounds (offset=" + std::to_string(payloadOffset) + ")");
+      inBufferComplete_ = true;
+      return std::nullopt;
     }
 
     rtpHdr->marker = 0;
@@ -313,12 +341,14 @@ class RTPPacker::Impl {
 
     int outSize = params_.maxPacketLength + FU_HEADERS_SIZE;
     if (outSize > MAX_OUTBUF_SIZE) {
-      throw PackException("RTP output buffer overflow (middle FU-A, size=" + std::to_string(outSize) + ")");
+      log::error("RTP output buffer overflow (middle FU-A, size=" + std::to_string(outSize) + ")");
+      inBufferComplete_ = true;
+      return std::nullopt;
     }
 
     std::memcpy(outBuf + FU_HEADERS_SIZE, nalu_.data + 1 + payloadOffset, params_.maxPacketLength);
     fuIndex_++;
-    return Buffer(outBuf, outSize);
+    return makePacket(outBuf, outSize, /*marker=*/false);
   }
 
   /**
@@ -343,11 +373,12 @@ class RTPPacker::Impl {
     // 查找下一个起始码
     char* curNaluPtr = nextNaluPtr_;
     char* nextPtr = curNaluPtr + nalu_.startCodeLen;
+    char* base = reinterpret_cast<char*>(inBuffer_.data());
 
     while (true) {
       nextPtr++;
 
-      if (nextPtr - inBuffer_ >= inBufferSize_) {
+      if (nextPtr - base >= inBufferSize_) {
         nextNaluPtr_ = nullptr;
         break;
       }
@@ -367,34 +398,34 @@ class RTPPacker::Impl {
     return 1;
   }
 
-  RTPPackerParams params_;        /**< 打包器参数 */
-  std::vector<char> outBuffer_;   /**< 输出缓冲区 */
-  char* inBuffer_ = nullptr;      /**< 输入缓冲区 */
-  char* nextNaluPtr_ = nullptr;   /**< 下一个NAL单元指针 */
-  int inBufferSize_ = 0;          /**< 输入缓冲区大小 */
-  int fuCounter_ = 0;             /**< FU计数器 */
-  int lastFuSize_ = 0;            /**< 最后一个FU大小 */
-  int fuIndex_ = 0;               /**< 当前FU索引 */
-  bool inBufferComplete_ = false; /**< 输入缓冲区是否处理完毕 */
-  bool naluComplete_ = true;      /**< 当前NAL单元是否完成 */
-  NALU nalu_;                     /**< 当前NAL单元 */
-  uint16_t seqNum_ = 0;           /**< 序列号 */
-  uint32_t tsStartMillisec_ = 0;  /**< 起始毫秒时间戳 */
-  uint32_t tsCurrentSample_ = 0;  /**< 当前采样时间戳 */
+  PacketizerParams params_;          /**< 打包器参数 */
+  std::shared_ptr<IClock> clock_;    /**< 注入时钟 */
+  std::vector<char> outBuffer_;      /**< 输出 scratch 缓冲区 */
+  std::vector<uint8_t> inBuffer_;    /**< 输入缓冲区（拥有型，拷贝自调用方） */
+  char* nextNaluPtr_ = nullptr;      /**< 下一个NAL单元指针（指向 inBuffer_ 内部） */
+  int inBufferSize_ = 0;             /**< 输入缓冲区大小 */
+  int fuCounter_ = 0;                /**< FU计数器 */
+  int lastFuSize_ = 0;               /**< 最后一个FU大小 */
+  int fuIndex_ = 0;                  /**< 当前FU索引 */
+  bool inBufferComplete_ = false;    /**< 输入缓冲区是否处理完毕 */
+  bool naluComplete_ = true;         /**< 当前NAL单元是否完成 */
+  NALU nalu_;                        /**< 当前NAL单元 */
+  uint16_t seqNum_ = 0;              /**< 序列号 */
+  int64_t startMillis_ = 0;          /**< 起始毫秒时刻（注入时钟采样） */
+  uint32_t tsCurrentSample_ = 0;     /**< 当前采样时间戳 */
 };
 
 // ============================================================================
 // 公共接口实现
 // ============================================================================
 
-RTPPacker::RTPPacker(const RTPPackerParams& params) : pImpl_(std::make_unique<Impl>(params)) {}
+RtpPacketizer::RtpPacketizer(const PacketizerParams& params, std::shared_ptr<IClock> clock)
+    : impl_(std::make_unique<Impl>(params, std::move(clock))) {}
 
-RTPPacker::~RTPPacker() = default;
+RtpPacketizer::~RtpPacketizer() = default;
 
-void RTPPacker::put(const Buffer& input) { pImpl_->put(input); }
+void RtpPacketizer::submit(const EncodedFrame& frame) { impl_->submit(frame); }
 
-std::optional<Buffer> RTPPacker::get() { return pImpl_->get(); }
-
-const RTPPackerParams& RTPPacker::getParams() const { return pImpl_->getParams(); }
+std::optional<Packet> RtpPacketizer::next() { return impl_->next(); }
 
 }  // namespace camera_toolkit

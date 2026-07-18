@@ -6,6 +6,7 @@ includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
 Name: camera_toolkit
 Description: @PROJECT_DESCRIPTION@
 Version: @PROJECT_VERSION@
-Requires: libavcodec libavutil libswscale
+Requires.private: libavcodec libavutil libswscale
 Libs: -L${libdir} -lcamera_toolkit
+Libs.private: -pthread
 Cflags: -I${includedir}

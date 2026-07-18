@@ -1,5 +1,7 @@
 # 构建输出
 build/
+build-*/
+cmake-build-*/
 out/
 
 # CMake 生成文件
