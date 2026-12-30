@@ -1,32 +1,41 @@
 /**
  * @file rtp_packetizer.h
- * @brief H264 NAL → RTP (FU-A) 打包器（IPacketizer 实现）
+ * @brief H264 访问单元 → RTP (单 NAL / FU-A) 打包器（IPacketizer 实现）
  *
- * 基础设施层实现：把上一层交付的编码帧拆分为一个或多个 RTP 包。
- * 头文件零实现细节依赖（PIMPL 隐藏），仅暴露领域接口，便于上层面向接口编排与替身测试。
- * 时钟经由 IClock 注入，使 RTP 时间戳可确定性测试（修正旧代码直接读墙钟的抖动问题）。
+ * 基础设施层实现：把完整访问单元（Annex B 码流，可含多个 NAL）拆分为 RTP 包。
+ * 时间戳直接由 AU 携带的 MediaTime（PTS + 有理时间基）换算为 90 kHz，不读取墙钟；
+ * 同一 AU 内所有包共享同一时间戳，仅最后一个 NAL 的最后一个包设置 Marker。
+ * 头文件零实现细节依赖（PIMPL 隐藏），仅暴露领域接口。
  */
 #pragma once
+
 #include <memory>
-#include <optional>
+
 #include "camera_toolkit/domain/interfaces.h"
+
 namespace camera_toolkit {
 
 /**
- * @brief RTP 打包器：将编码帧的 NAL 单元打包为 RTP 包
+ * @brief RTP 打包器
  *
  * 单个 NAL 若不超过 maxPacketLength 以单 NALU 模式打包，否则以 FU-A 分片打包。
- * submit() 会拷贝调用方数据到内部缓冲区（拥有型，修正旧代码悬垂指针问题），
- * next() 反复取出下一个包直到当前帧耗尽返回 nullopt。
+ * packetize() 同步 emit 每个包（Packet 引用仅在回调内有效），序列号跨 AU 递增。
  */
 class RtpPacketizer : public IPacketizer {
  public:
-  RtpPacketizer(const PacketizerParams& params, std::shared_ptr<IClock> clock);
+  /**
+   * @brief 构造打包器
+   * @param params 打包参数（maxPacketLength 必须位于 [1, 10224]）
+   * @throws std::invalid_argument 参数非法
+   */
+  explicit RtpPacketizer(const PacketizerParams& params);
   ~RtpPacketizer() override;
-  void submit(const EncodedFrame& frame) override;
-  std::optional<Packet> next() override;
+
+  Result<void> packetize(const AccessUnit& au, const EmitPacket& emit) override;
+
  private:
   class Impl;
   std::unique_ptr<Impl> impl_;
 };
-}
+
+}  // namespace camera_toolkit

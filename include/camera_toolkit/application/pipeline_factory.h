@@ -8,6 +8,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "camera_toolkit/application/pipeline.h"
@@ -37,6 +38,9 @@ struct PipelineSpec {
   bool enableOverlay = true;    /**< 叠加时间戳（有 YUV 帧时） */
 
   std::string outputFile;       /**< 落盘文件（为空则不落盘） */
+
+  /** @brief 缩放目标尺寸；未指定时沿用采集协商后的实际尺寸（需要转换/编码才有效） */
+  std::optional<OutputSize> targetSize;
 };
 
 /**

@@ -1,15 +1,18 @@
 /**
  * @file fakes.h
- * @brief 测试替身：无需真实摄像头/FFmpeg/网络即可对流水线做单元测试
- *
- * 这些 fake 实现证明了新架构的核心可测试性收益——面向接口 + 依赖注入。
+ * @brief 测试替身：无需真实摄像头/FFmpeg/网络即可验证流水线契约
  */
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
+#include <functional>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -19,7 +22,7 @@ namespace camera_toolkit {
 namespace test {
 
 /**
- * @brief 可控时钟：nowMillis 由测试推进，使时间相关逻辑可确定性验证
+ * @brief 可控时钟
  */
 class FakeClock : public IClock {
  public:
@@ -34,136 +37,331 @@ class FakeClock : public IClock {
 /**
  * @brief 假视频源：产出固定数量的 YUV420 帧后持续返回 Timeout
  *
- * 支持故障注入：failNextFrames 使接下来的 nextFrame 返回错误，
- * failResets 使接下来的 reset() 失败——用于验证 Pipeline 的恢复编排。
+ * 支持：启动失败、帧错误注入、reset 失败、reset 后持续失败（A8）、取消唤醒。
  */
 class FakeSource : public IVideoSource {
  public:
   FakeSource(int width, int height, int frameCount, Duration frameInterval = Duration{0})
       : format_{PixelFormat::YUV420, width, height},
-        frameBytes_(static_cast<size_t>(width) * height * 3 / 2),
+        frameBytes_(bytesForFrame(format_)),
         remaining_(frameCount),
         frameInterval_(frameInterval),
         pool_(FramePool::create(frameBytes_, 6)) {}
 
-  Result<void> start() override { return ok(); }
-  Result<void> stop() override { return ok(); }
+  Result<void> start() override {
+    starts_.fetch_add(1);
+    if (failStarts_.fetch_sub(1) > 0) {
+      return makeError(ErrorCode::DeviceNotFound, "injected start failure");
+    }
+    cancelled_.store(false);
+    return ok();
+  }
+
+  Result<void> stop() override {
+    stops_.fetch_add(1);
+    return ok();
+  }
 
   Result<FramePtr> nextFrame(Duration timeout) override {
+    if (blockInNextFrame_) {
+      std::unique_lock<std::mutex> lk(blockMutex_);
+      blockCv_.wait(lk, [&] { return cancelled_.load(); });
+      return makeError(ErrorCode::Cancelled, "cancelled");
+    }
+    if (cancelled_.load()) {
+      return makeError(ErrorCode::Cancelled, "cancelled");
+    }
+    if (persistentError_.has_value()) {
+      return makeError(*persistentError_, "injected persistent source error");
+    }
     if (injectedErrors_.fetch_sub(1) > 0) {
       return makeError(injectedCode_, "injected source error");
     }
     if (remaining_.fetch_sub(1) <= 0) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(5));  // 避免 busy loop
+      if (frameInterval_.count() > 0) {
+        std::this_thread::sleep_for(std::min(frameInterval_, std::chrono::milliseconds(2)));
+      } else {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
       return makeError(ErrorCode::Timeout, "no more frames");
     }
-    if (frameInterval_.count() > 0) std::this_thread::sleep_for(frameInterval_);
+    if (frameInterval_.count() > 0) {
+      // 分片睡眠便于取消及时生效
+      auto remain = frameInterval_;
+      while (remain.count() > 0 && !cancelled_.load()) {
+        auto step = std::min(remain, Duration{2});
+        std::this_thread::sleep_for(step);
+        remain -= step;
+      }
+    }
+    if (cancelled_.load()) {
+      return makeError(ErrorCode::Cancelled, "cancelled");
+    }
     FramePtr f = pool_->acquireFor(timeout);
     if (!f) return makeError(ErrorCode::OutOfBuffers, "pool exhausted");
     std::memset(f->data(), 0x80, frameBytes_);
-    f->setSize(frameBytes_);
     f->setFormat(format_);
-    f->setPts(pts_++);
+    f->setSize(frameBytes_);
+    f->setTime(MediaTime{pts_++, 1, 30});
     produced_.fetch_add(1);
     return f;
   }
 
-  /** @brief 恢复契约：清除注入的采集故障；failResets 期间恢复本身也失败 */
-  Result<void> reset() override {
+  Result<void> reset(Deadline /*deadline*/) override {
     resets_.fetch_add(1);
     if (failResets_.fetch_sub(1) > 0) {
       return makeError(ErrorCode::DeviceNotFound, "injected reset failure");
     }
     injectedErrors_.store(0);
+    cancelled_.store(false);
     return ok();
   }
 
-  FrameFormat format() const override { return format_; }
-  int produced() const { return produced_.load(); }
-  int resets() const { return resets_.load(); }
+  void cancel() noexcept override {
+    cancelled_.store(true);
+    blockCv_.notify_all();
+  }
 
-  /** @brief 注入：接下来 n 次 nextFrame 返回 code */
+  FrameFormat format() const override { return format_; }
+
+  int produced() const { return produced_.load(); }
+  int inFlightFrames() const { return static_cast<int>(pool_->count() - pool_->available()); }
+  int resets() const { return resets_.load(); }
+  int starts() const { return starts_.load(); }
+  int stops() const { return stops_.load(); }
+
+  void failStart(int n = 1) { failStarts_.store(n); }
   void failNextFrames(int n, ErrorCode code = ErrorCode::DeviceError) {
+    persistentError_.reset();
     injectedCode_ = code;
     injectedErrors_.store(n);
   }
-  /** @brief 注入：接下来 n 次 reset 失败 */
   void failResets(int n) { failResets_.store(n); }
+
+  /** @brief A8：reset 成功但取帧持续失败（reset 不清除该注入） */
+  void failPersistently(ErrorCode code = ErrorCode::DeviceError) { persistentError_ = code; }
+  void clearPersistentError() { persistentError_.reset(); }
+
+  /** @brief 让 nextFrame 阻塞直到 cancel()（A7/A9 取消测试） */
+  void blockInNextFrame(bool block) { blockInNextFrame_ = block; }
 
  private:
   FrameFormat format_;
-  size_t frameBytes_;
+  std::size_t frameBytes_;
   std::atomic<int> remaining_;
   Duration frameInterval_;
   std::atomic<int> produced_{0};
   std::atomic<int> resets_{0};
+  std::atomic<int> starts_{0};
+  std::atomic<int> stops_{0};
+  std::atomic<int> failStarts_{0};
   std::atomic<int> injectedErrors_{0};
   std::atomic<int> failResets_{0};
   ErrorCode injectedCode_ = ErrorCode::DeviceError;
+  std::optional<ErrorCode> persistentError_;
+  std::atomic<bool> cancelled_{false};
+  bool blockInNextFrame_ = false;
+  std::mutex blockMutex_;
+  std::condition_variable blockCv_;
   int64_t pts_ = 0;
   std::shared_ptr<FramePool> pool_;
 };
 
 /**
- * @brief 假编码器：为每帧产出一个带起始码的伪 NAL，记录调用次数
+ * @brief 假转换器：模拟缩放/格式转换，输出新尺寸与平面布局
+ */
+class FakeConverter : public IFrameConverter {
+ public:
+  FakeConverter(FrameFormat outputFormat, std::shared_ptr<FramePool> pool)
+      : format_(outputFormat), pool_(std::move(pool)) {}
+
+  Result<FramePtr> convert(const VideoFrameView& input) override {
+    converted_.fetch_add(1);
+    FramePtr out = pool_->tryAcquire();
+    if (!out) return makeError(ErrorCode::OutOfBuffers, "converter pool empty");
+    out->setFormat(format_);
+    const std::size_t bytes = bytesForFrame(format_);
+    out->setSize(bytes);
+    if (bytes > 0) std::memset(out->data(), 0x40, bytes);
+    out->setTime(input.time);
+    out->setCaptureSequence(input.captureSequence);
+    return out;
+  }
+
+  FrameFormat outputFormat() const override { return format_; }
+  int converted() const { return converted_.load(); }
+
+ private:
+  FrameFormat format_;
+  std::shared_ptr<FramePool> pool_;
+  std::atomic<int> converted_{0};
+};
+
+/**
+ * @brief 假编码器：支持延迟输出、一次多输出、排空、关键帧请求与恢复同步验证
  */
 class FakeEncoder : public IVideoEncoder {
  public:
-  Result<EncodedFrame> encode(const FrameView& input) override {
-    count_.fetch_add(1);
+  Result<void> encode(const VideoFrameView& frame, const EmitAu& emit) override {
+    encodeCount_.fetch_add(1);
     if (failEncodes_.fetch_sub(1) > 0) {
       return makeError(ErrorCode::EncodeFailed, "injected encode failure");
     }
-    EncodedFrame f;
-    f.data = {0x00, 0x00, 0x00, 0x01, 0x65, 0x11, 0x22, 0x33};  // FU 起始码 + NAL(type=5,IDR)
-    f.type = NalType::I;
-    f.pts = input.pts;
-    return f;
-  }
-  Result<void> reconfigure(const EncoderParams&) override { return ok(); }
-  void requestKeyFrame() override { keyFrameRequested_.fetch_add(1); }
+    if (persistentEncodeError_) {
+      return makeError(ErrorCode::EncodeFailed, "injected persistent encode failure");
+    }
+    if (drained_) {
+      return makeError(ErrorCode::InvalidState, "encoder drained; reset required");
+    }
 
-  /** @brief 恢复契约：清除注入的编码故障 */
+    bool idr = false;
+    if (needIdr_.exchange(false)) {
+      idr = true;
+    } else if (keyFrameRequested_.exchange(false)) {
+      idr = true;
+    } else if (encodeCount_.load() == 1) {
+      idr = true;
+    }
+    pending_.push_back(Pending{frame.time, frame.captureSequence, idr});
+
+    // 延迟 delayFrames_ 帧：仅当缓冲中超过延迟窗口时输出队首
+    while (pending_.size() > static_cast<std::size_t>(delayFrames_)) {
+      auto pr = emitOne(emit);
+      if (!pr) return pr.error();
+    }
+    return ok();
+  }
+
+  Result<void> drain(const EmitAu& emit) override {
+    drainCalls_.fetch_add(1);
+    if (failDrain_) return makeError(ErrorCode::EncodeFailed, "injected drain failure");
+    drained_ = true;
+    // 一次排空调用可连续输出多个 AU
+    while (!pending_.empty()) {
+      auto pr = emitOne(emit);
+      if (!pr) return pr.error();
+    }
+    return ok();
+  }
+
   Result<void> reset() override {
     resets_.fetch_add(1);
+    if (failResets_.fetch_sub(1) > 0) {
+      return makeError(ErrorCode::EncodeFailed, "injected encoder reset failure");
+    }
+    pending_.clear();
+    drained_ = false;
+    needIdr_.store(true);
+    keyFrameRequested_.store(false);
     failEncodes_.store(0);
     return ok();
   }
 
-  int count() const { return count_.load(); }
-  int keyFrameRequests() const { return keyFrameRequested_.load(); }
-  int resets() const { return resets_.load(); }
+  void requestKeyFrame() noexcept override {
+    keyFrameRequests_.fetch_add(1);
+    keyFrameRequested_.store(true);
+  }
 
-  /** @brief 注入：接下来 n 次 encode 返回 EncodeFailed */
+  int count() const { return encodeCount_.load(); }
+  int keyFrameRequests() const { return keyFrameRequests_.load(); }
+  int resets() const { return resets_.load(); }
+  int emitted() const { return emitted_.load(); }
+  int drainCalls() const { return drainCalls_.load(); }
+  bool drained() const { return drained_; }
+
+  void setDelayFrames(int n) { delayFrames_ = n; }
   void failNextEncodes(int n) { failEncodes_.store(n); }
+  void failResets(int n) { failResets_.store(n); }
+  void failPersistentlyEncode(bool on) { persistentEncodeError_ = on; }
+  void failDrain(bool on) { failDrain_ = on; }
 
  private:
-  std::atomic<int> count_{0};
-  std::atomic<int> keyFrameRequested_{0};
+  struct Pending {
+    MediaTime time;
+    std::uint64_t seq = 0;
+    bool idr = false;
+  };
+
+  Result<void> emitOne(const EmitAu& emit) {
+    Pending p = pending_.front();
+    pending_.pop_front();
+    AccessUnit au;
+    au.time = p.time;
+    au.captureSequence = p.seq;
+    au.idr = p.idr;
+    au.selfContained = p.idr;
+    auto appendNal = [&](uint8_t header, uint8_t fill, std::size_t payload) {
+      au.annexB.push_back(0);
+      au.annexB.push_back(0);
+      au.annexB.push_back(0);
+      au.annexB.push_back(1);
+      au.annexB.push_back(header);
+      au.annexB.push_back(fill);
+      for (std::size_t i = 0; i < payload; ++i) au.annexB.push_back(fill);
+      // 末尾附带采集序号，便于测试识别某个 AU 的字节内容
+      au.annexB.push_back(static_cast<uint8_t>(p.seq & 0xFF));
+    };
+    if (p.idr) {
+      appendNal(0x67, 0x42, 4);  // SPS
+      appendNal(0x68, 0xCE, 2);  // PPS
+      appendNal(0x65, 0x88, 12); // IDR
+    } else {
+      appendNal(0x41, 0x9A, 12); // 非 IDR 图像
+    }
+    emitted_.fetch_add(1);
+    return emit(std::move(au));
+  }
+
+  std::atomic<int> encodeCount_{0};
+  std::atomic<int> keyFrameRequests_{0};
   std::atomic<int> resets_{0};
+  std::atomic<int> emitted_{0};
+  std::atomic<int> drainCalls_{0};
   std::atomic<int> failEncodes_{0};
+  std::atomic<int> failResets_{0};
+  std::atomic<bool> keyFrameRequested_{false};
+  std::atomic<bool> needIdr_{true};
+  std::deque<Pending> pending_;
+  int delayFrames_ = 0;
+  bool drained_ = false;
+  bool failDrain_ = false;
+  bool persistentEncodeError_ = false;
+  friend class FakeEncoderAccess;
 };
 
 /**
- * @brief 假传输：记录发送的每个包，断言输出内容
+ * @brief 假传输：记录发送的每个包，支持发送/重连失败注入与阻塞取消
  */
 class FakeTransport : public ITransport {
  public:
-  Result<size_t> send(const Packet& packet) override {
+  Result<void> send(const Packet& packet, Deadline /*end*/) override {
+    const int call = sendCalls_.fetch_add(1) + 1;
+    if (blockSend_) {
+      blockedSends_.fetch_add(1);
+      std::unique_lock<std::mutex> lk(cancelMutex_);
+      cancelCv_.wait(lk, [&] { return cancelled_.load(); });
+      blockedSends_.fetch_sub(1);
+      return makeError(ErrorCode::Cancelled, "cancelled while sending");
+    }
+    cancelsChecked_.fetch_add(1);
+    if (cancelled_.load()) return makeError(ErrorCode::Cancelled, "cancelled");
+    const int failAt = failOnCall_.load();
+    if (failAt == call) {
+      failOnCall_.store(-1);
+      connected_.store(false);
+      return makeError(ErrorCode::SendFailed, "injected send failure at call");
+    }
     if (failSends_.fetch_sub(1) > 0) {
       connected_.store(false);
       return makeError(ErrorCode::SendFailed, "injected send failure");
     }
     std::lock_guard<std::mutex> lk(mutex_);
     sent_.push_back(packet.data);
-    return packet.data.size();
-  }
-  ConnectionState state() const override {
-    return connected_.load() ? ConnectionState::Connected : ConnectionState::Disconnected;
+    sentMarkers_.push_back(packet.marker);
+    return ok();
   }
 
-  /** @brief 恢复契约：failReconnects 期间失败，之后恢复连接 */
-  Result<void> reconnect() override {
+  Result<void> reconnect(Deadline /*end*/) override {
     reconnects_.fetch_add(1);
     if (failReconnects_.fetch_sub(1) > 0) {
       return makeError(ErrorCode::ConnectionFailed, "injected reconnect failure");
@@ -172,7 +370,16 @@ class FakeTransport : public ITransport {
     return ok();
   }
 
-  size_t packetCount() const {
+  void cancel() noexcept override {
+    cancelled_.store(true);
+    cancelCv_.notify_all();
+  }
+
+  ConnectionState state() const override {
+    return connected_.load() ? ConnectionState::Connected : ConnectionState::Disconnected;
+  }
+
+  std::size_t packetCount() const {
     std::lock_guard<std::mutex> lk(mutex_);
     return sent_.size();
   }
@@ -180,20 +387,39 @@ class FakeTransport : public ITransport {
     std::lock_guard<std::mutex> lk(mutex_);
     return sent_;
   }
+  std::vector<bool> markers() const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return sentMarkers_;
+  }
   int reconnects() const { return reconnects_.load(); }
+  int sendCalls() const { return sendCalls_.load(); }
+  bool isBlockedInSend() const { return blockedSends_.load() > 0; }
 
-  /** @brief 注入：接下来 n 次 send 返回 SendFailed */
   void failNextSends(int n) { failSends_.store(n); }
-  /** @brief 注入：接下来 n 次 reconnect 失败 */
+  /** @brief 第 oneBasedCall 次 send 调用失败一次（1 基） */
+  void failOnSendCall(int oneBasedCall) { failOnCall_.store(oneBasedCall); }
   void failReconnects(int n) { failReconnects_.store(n); }
+  void setBlockSend(bool on) { blockSend_ = on; }
+  void resetCancel() {
+    cancelled_.store(false);
+  }
 
  private:
   mutable std::mutex mutex_;
   std::vector<std::vector<uint8_t>> sent_;
+  std::vector<bool> sentMarkers_;
   std::atomic<bool> connected_{true};
+  std::atomic<bool> cancelled_{false};
+  std::atomic<bool> blockSend_{false};
   std::atomic<int> failSends_{0};
+  std::atomic<int> failOnCall_{-1};
+  std::atomic<int> sendCalls_{0};
+  std::atomic<int> blockedSends_{0};
   std::atomic<int> failReconnects_{0};
   std::atomic<int> reconnects_{0};
+  std::atomic<int> cancelsChecked_{0};
+  std::mutex cancelMutex_;
+  std::condition_variable cancelCv_;
 };
 
 }  // namespace test

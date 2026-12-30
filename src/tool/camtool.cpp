@@ -150,7 +150,12 @@ int main(int argc, char* argv[]) {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
 
-  pipeline->stop();
+  // 正常中断按 Drain 收尾编码器与文件；等待有界，超时则强制失败返回
+  auto stopRes = pipeline->stop(StopMode::Drain, Duration{3000});
+  if (!stopRes) {
+    std::cerr << "--- Failed to stop pipeline: " << stopRes.error().message() << std::endl;
+    return -1;
+  }
 
   if (pipeline->state() == PipelineState::Faulted) {
     std::cerr << "--- Pipeline terminated with fault" << std::endl;

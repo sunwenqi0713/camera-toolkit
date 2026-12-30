@@ -151,7 +151,10 @@ int main() {
     while (!g_quit && !pipeline->finished()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
-    pipeline->stop();  // 优雅停机：关闭队列/帧池 → 各线程退出 → join
+    // 优雅排空：停止采集 → 排空处理/输出队列 → 排空编码器尾帧 → 收尾文件；超时转 Abort 并返回 Timeout
+    if (auto sr = pipeline->stop(StopMode::Drain, Duration{3000}); !sr) {
+        std::cerr << "stop failed: " << sr.error().message() << '\n';
+    }
 
     return pipeline->state() == PipelineState::Faulted ? 1 : 0;
 }
@@ -167,35 +170,38 @@ int main() {
 
 using namespace camera_toolkit;
 
-// 单帧回调式"传输"：把编码后的 RTP 包交给自定义处理
+// 自定义"传输"：实现带截止时间与取消的 ITransport
 class MyTransport : public ITransport {
 public:
-    Result<size_t> send(const Packet& p) override {
+    Result<void> send(const Packet& p, Deadline /*end*/) override {
         // ... 自定义发送/转发 ...
-        return p.data.size();
+        return ok();
     }
+    Result<void> reconnect(Deadline /*end*/) override { return ok(); }
+    void cancel() noexcept override {}
     ConnectionState state() const override { return ConnectionState::Connected; }
 };
 
 std::unique_ptr<Pipeline> makePipeline() {
-    auto clock   = std::make_shared<SystemClock>();
-    auto srcPool = FramePool::create(/*bytes*/ 640 * 480 * 4, /*count*/ 6);
+    auto srcPool = FramePool::create(/*capacityBytes*/ 640 * 480 * 2, /*count*/ 6);
 
-    SourceParams sp; sp.deviceName = "/dev/video0";
-    auto source = V4l2Source::create(sp, srcPool);         // Result<unique_ptr<...>>
+    SourceParams sp;
+    sp.deviceName = "/dev/video0";
+    auto source  = V4l2Source::create(sp, srcPool);        // Result<unique_ptr<...>>
     auto encoder = FfmpegH264Encoder::create(EncoderParams{});
     if (!source || !encoder) return nullptr;
 
     PipelineComponents comps;
-    comps.clock = clock;
-    comps.pools.push_back(srcPool);
+    comps.pools.push_back(srcPool);                        // 停机时关闭以唤醒阻塞的 acquire
     comps.source     = std::move(source).value();
     comps.encoder    = std::move(encoder).value();
-    comps.packetizer = std::make_unique<RtpPacketizer>(PacketizerParams{}, clock);
+    comps.packetizer = std::make_unique<RtpPacketizer>(PacketizerParams{});
     comps.transport  = std::make_unique<MyTransport>();    // ← 注入自定义实现
     comps.sink       = std::make_shared<NullSink>();
 
-    return std::make_unique<Pipeline>(std::move(comps), PipelineConfig{});
+    auto pipeline = std::make_unique<Pipeline>(std::move(comps), PipelineConfig{});
+    // start() 后由内部三线程驱动；正常停止用 stop(StopMode::Drain, Duration{3000})
+    return pipeline;
 }
 ```
 
@@ -289,43 +295,53 @@ camtool -d -s 3 -o output.h264
 
 | 接口 | 职责 | 生产实现 |
 |------|------|----------|
-| `IVideoSource` | 采集视频帧 → `Result<FramePtr>`；`reset()` 故障后重开设备 | `V4l2Source` |
+| `IVideoSource` | 采集视频帧 → `Result<FramePtr>`；`reset(Deadline)` 重开设备、`cancel()` 唤醒等待 | `V4l2Source` |
 | `ICameraControl` | 亮度/对比度/饱和度控制（ISP：与采集分离） | `V4l2Source` |
 | `IFrameConverter` | 像素格式/分辨率转换 | `SwscaleConverter` |
 | `IOverlay` | 在帧上叠加时间戳/文字 | `BitmapOverlay` |
-| `IVideoEncoder` | H.264 编码、重配置、请求关键帧；`reset()` 重建编码上下文 | `FfmpegH264Encoder` |
-| `IPacketizer` | NAL → RTP（FU-A 分片） | `RtpPacketizer` |
-| `ITransport` | UDP/TCP 发送 + 连接状态；`reconnect()` 断线重连 | `SocketTransport` |
+| `IVideoEncoder` | H.264 同步 emit 编码、`drain()` 排空、请求关键帧；`reset()` 重建编码上下文 | `FfmpegH264Encoder` |
+| `IPacketizer` | 完整访问单元（AU）→ RTP（FU-A 分片、末 NAL 末包 marker） | `RtpPacketizer` |
+| `ITransport` | UDP/TCP 带截止时间发送 + 连接状态；`reconnect(Deadline)` 断线重连、`cancel()` 取消 | `SocketTransport` |
+| `IByteSink` | 末级字节汇聚（文件/丢弃）：`write()`、`finish()` 均返回 `Result` | `FileSink` / `NullSink` |
 | `IClock` | 单调时钟（时间戳可注入/可测试） | `SystemClock` |
 
 ```cpp
-// 核心接口签名（节选）
+// 核心接口签名（节选；完整定义见 include/camera_toolkit/domain/interfaces.h）
 class IVideoSource {
 public:
     virtual Result<void>     start() = 0;
     virtual Result<void>     stop()  = 0;
     virtual Result<FramePtr> nextFrame(Duration timeout) = 0;  // 拥有型帧，可安全持有/入队
     virtual FrameFormat      format() const = 0;
-    virtual Result<void>     reset();          // 恢复契约：完全重开设备（默认 stop+start）
+    virtual Result<void>     reset(Deadline deadline) = 0;     // 恢复契约：重开设备，之后需验证首帧
+    virtual void             cancel() noexcept = 0;            // 唤醒阻塞中的 nextFrame/reset
 };
 
 class IVideoEncoder {
 public:
-    virtual Result<EncodedFrame> encode(const FrameView& input) = 0;   // Again 表示编码器延迟
-    virtual Result<void>         reconfigure(const EncoderParams&) = 0;
-    virtual void                 requestKeyFrame() = 0;  // 线程安全（原子标志）
-    virtual Result<void>         reset();                // 恢复契约：重建编码器（默认无操作）
+    // 同步 emit：一次调用可输出 0..N 个完整 AU；无输出也是成功；回调失败立即停止生产
+    virtual Result<void> encode(const VideoFrameView& frame, const EmitAu& emit) = 0;
+    virtual Result<void> drain(const EmitAu& emit) = 0;         // 流结束：送空帧并收至 EOF
+    virtual Result<void> reset() = 0;                          // 重建编码器；需收到含 SPS/PPS 的 IDR 才算恢复
+    virtual void         requestKeyFrame() noexcept = 0;       // 线程安全（原子标志）
+};
+
+class IPacketizer {
+public:
+    virtual Result<void> packetize(const AccessUnit& au, const EmitPacket& emit) = 0;
 };
 
 class ITransport {
 public:
-    virtual Result<size_t>  send(const Packet& packet) = 0;
-    virtual ConnectionState state() const = 0;
-    virtual Result<void>    reconnect();       // 恢复契约：断线重连（默认"不支持"）
+    virtual Result<void>     send(const Packet& packet, Deadline end) = 0;
+    virtual Result<void>     reconnect(Deadline end) = 0;
+    virtual void             cancel() noexcept = 0;
+    virtual ConnectionState  state() const = 0;
 };
 ```
 
-> 恢复契约方法均带默认实现，自定义实现（如 README 上文的 `MyTransport`）无需改动即可编译。
+> 帧以 `VideoFrameView` 传递：每个平面带 `offset/bytes/stride` 与 `MediaTime{pts,num,den}`、采集序号；
+> 编码输出为 `AccessUnit{annexB, time, captureSequence, dts, idr, selfContained}`。
 
 ### 基础设施实现的构造
 
@@ -333,15 +349,16 @@ public:
 `Result`** 而非抛异常；纯逻辑组件用普通构造函数：
 
 ```cpp
-// 工厂（构造可能失败）
+// 工厂（构造可能失败，返回 Result）
 Result<std::unique_ptr<V4l2Source>>        V4l2Source::create(const SourceParams&, std::shared_ptr<FramePool>);
 Result<std::unique_ptr<SwscaleConverter>>  SwscaleConverter::create(const ConverterParams&, std::shared_ptr<FramePool>);
 Result<std::unique_ptr<FfmpegH264Encoder>> FfmpegH264Encoder::create(const EncoderParams&);
 Result<std::unique_ptr<SocketTransport>>   SocketTransport::create(const TransportParams&);
+Result<std::shared_ptr<FileSink>>          FileSink::create(const std::string& path);
 
 // 普通构造（不会失败）
-RtpPacketizer(const PacketizerParams&, std::shared_ptr<IClock>);
-BitmapOverlay(const OverlayParams&,   std::shared_ptr<IClock>);
+RtpPacketizer(const PacketizerParams&);
+BitmapOverlay(const OverlayParams&, std::shared_ptr<IClock>);
 ```
 
 ### 编排：Pipeline
@@ -353,13 +370,21 @@ Result<std::unique_ptr<Pipeline>> buildStandardPipeline(const PipelineSpec&);
 class Pipeline {
 public:
     Pipeline(PipelineComponents components, PipelineConfig config);  // 手动依赖注入
-    Result<void>  start();       // 启动三线程流水线
-    void          requestStop(); // 请求停止（可从等待线程调用）
-    void          stop();        // 停止并 join，优雅关闭
-    PipelineState state() const; // Idle/Configured/Running/Draining/Stopped/Faulted
+    Result<void>  start();                              // 启动三线程流水线
+    void          requestStop() noexcept;               // 立即中止请求（幂等，可从事件回调调用，不 join）
+    void          stop();                               // 兼容入口：Drain + config.drainBudget
+    Result<void>  stop(StopMode mode, Duration budget); // Drain 排空（超时转 Abort 返回 Timeout）/ Abort
+    PipelineState state() const;                        // Configured/Starting/Running/Draining/Stopping/Stopped/Faulted
     bool          finished() const;
+    PipelineStats stats() const;                        // captured/droppedRaw/encoded/droppedAu/sentPackets/sentBytes/恢复次数/队列深度
+    std::optional<Error> lastError() const;             // 首个根因（清理错误不覆盖）
 };
 ```
+
+`PipelineSpec::targetSize`（`std::optional<OutputSize>`）可指定缩放目标尺寸；未指定时沿用采集协商出的实际尺寸。
+`buildStandardPipeline` 在分配帧池、打开设备、联网或创建文件**之前**完成静态校验：无编码却启用打包、
+网络与文件同时启用、无效尺寸/容量溢出、零队列深度、启用网络但地址或端口无效、非法 `targetSize`/`pad`
+等均返回 `InvalidArgument` 且不产生外部副作用。
 
 ## 错误处理
 
@@ -381,9 +406,9 @@ if (!r) {
 
 `Error` 携带一个 `ErrorCode`（`Timeout` / `Again` / `DeviceNotFound` / `DeviceError` /
 `UnsupportedFormat` / `CodecInitFailed` / `EncodeFailed` / `ConvertFailed` / `BufferOverflow` /
-`OutOfBuffers` / `ConnectionFailed` / `SendFailed` / `InvalidArgument` / `InvalidState` 等）
-与人类可读的 `detail`，通过 `error().message()` 组合输出。构造期失败经工厂 `create()` 以
-`Result` 返回；不可恢复的编程错误仍可能抛异常。
+`OutOfBuffers` / `ConnectionFailed` / `SendFailed` / `WriteFailed` / `PacketizeFailed` /
+`InvalidArgument` / `InvalidState` / `Cancelled` 等）与人类可读的 `detail`，通过
+`error().message()` 组合输出。构造期失败经工厂 `create()` 以 `Result` 返回；不可恢复的编程错误仍可能抛异常。
 
 ### 错误恢复（自愈）
 
@@ -405,17 +430,69 @@ cfg.transportRetry = {-1, std::chrono::milliseconds(200), std::chrono::milliseco
 
 cfg.onEvent = [](const PipelineEvent& e) {  // 工作线程调用：须线程安全、不阻塞
     // e.type:  StageError / RecoveryAttempt / Recovered / RecoveryExhausted / Faulted
-    // e.stage: Source / Converter / Overlay / Encoder / Packetizer / Transport
+    // e.stage: Source / Converter / Overlay / Encoder / Packetizer / Transport / Sink
     // e.error, e.attempt
 };
 ```
 
 约定的恢复语义：
 
-- **采集**：设备错误后按退避重试 `source->reset()`（V4L2 完整重开设备，覆盖 USB 拔插），预算耗尽才 `Faulted`。
-- **编码**：`encode` 失败后 `encoder->reset()` 重建编码上下文，恢复后自动请求关键帧。
-- **网络**：发送失败进入降级模式——继续消费队列但**丢弃实时包**（不阻塞上游），按退避节奏
-  `reconnect()`；重连成功后自动请求关键帧让解码端恢复画面。默认无限重试：网络中断不终止流水线。
+- **采集**：设备错误后按退避重试 `source->reset(deadline)`（V4L2 完整重开设备，覆盖 USB 拔插）。
+  reset 成功只进入验证期：首个布局合法且格式与协商一致的新帧才上报 `Recovered`；验证期失败继续消耗
+  **同一预算**并复用退避计数，预算耗尽才 `Faulted`（reset 成功但持续取帧失败不会误报恢复）。
+- **编码**：`encode` 失败后 `encoder->reset()` 重建编码上下文并请求关键帧；验证期只交付包含匹配
+  SPS/PPS 的 IDR（`idr && selfContained`），其余 AU 丢弃并计入 `droppedAu`；验证超时同样消耗同一预算。
+- **传输**：发送失败进入降级模式——继续消费队列但丢弃实时数据（不阻塞上游）。记录故障时最新采集序号
+  作为水位，按退避节奏 `reconnect(deadline)`；重连成功通过原子标志请求关键帧，丢弃水位之前及非同步的
+  AU；发送完整新同步 AU 成功后才上报 `Recovered` 并累计 `transportRecoveries`。UDP 仅代表本地发送成功。
+  默认无限重试：网络中断不终止流水线。
+- **停机**：`StopMode::Drain` 停止采集、排空队列与编码器尾帧并 `finish` 文件/收尾输出，预算耗尽转
+  `Abort` 并返回 `Timeout`；`StopMode::Abort` 立即取消采集、队列、帧池、退避与网络等待。事件回调内只能调用
+  `requestStop()`，不能调用 `stop()`/析构。重复停止幂等并返回已保存结果。
+
+## 版本、依赖与迁移（3.0）
+
+当前版本 **3.0.0**（`SOVERSION=3`，`pkg-config` 与 CMake 包版本同步）。相对 2.x 存在公共接口、虚表与
+`Pipeline` 私有布局变更，属于不兼容主版本，所有消费者需重新编译。
+
+### 依赖说明
+
+| 使用方式 | 需要的依赖 |
+|----------|------------|
+| 从源码构建库 | Linux（V4L2/POSIX）、支持 C++17 的 GCC 7+/Clang 5+、CMake 3.16+、`pkg-config`、FFmpeg 开发包（libavcodec/libavutil/libswscale）、Threads |
+| 链接 `camera_toolkit::camera_toolkit`（动态库） | 运行时：`libcamera_toolkit.so.3` 与 FFmpeg 运行库；配置消费者工程**不需要** FFmpeg 开发包或 `pkg-config` |
+| 链接 `camera_toolkit::camera_toolkit`（静态库） | 链接期需要 `pkg-config` 可找到 libavcodec/libavutil/libswscale |
+| 仅链接 `camera_toolkit::core` | header-only，仅需 Threads；静态安装下也无需 FFmpeg 开发包 |
+
+### 2.x → 3.0 迁移表
+
+| 领域 | 2.x 旧接口 | 3.0 新接口 | 说明 |
+|------|------------|------------|------|
+| 帧模型 | 单块连续内存、`FrameView` | 平面布局 `PlaneLayout{offset,bytes,stride}` + `VideoFrameView` | 支持行尾 padding；携带 `MediaTime` 与采集序号 |
+| 时间 | 裸 `uint64_t pts` | `MediaTime{pts,num,den}` | 换算 RTP 90 kHz 时间戳不再依赖取包节奏 |
+| 转换器 | `convert(FrameView)` | `convert(const VideoFrameView&)`；`ConverterParams::pad` | 输出保留输入时间与采集序号 |
+| 编码器 | `encode(const FrameView&) → Result<EncodedFrame>`、`reconfigure()` | `encode(VideoFrameView, EmitAu)`、`drain(EmitAu)`、`reset()`、`requestKeyFrame()` | 同步 emit 零至多个 `AccessUnit`；先取尽输出再重送输入 |
+| 编码参数 | `EncoderParams` 仅输出尺寸 | `srcWidth/Height` + `encWidth/Height`、`repeatParameterSets` | 由最终转换计划推导 |
+| 打包器 | `submit/next` + 时钟构造 | `packetize(const AccessUnit&, const EmitPacket&)`；`RtpPacketizer(const PacketizerParams&)` | 按完整 AU 处理；末 NAL 末包 marker；无时钟依赖 |
+| 传输 | `send(Packet)`、`reconnect()` | `send(Packet, Deadline)`、`reconnect(Deadline)`、`cancel()` | 带截止时间与取消；短写续传 |
+| 源 | `reset()` | `reset(Deadline)`、`cancel()`；`format()` 为协商后实际格式 | 取消可唤醒阻塞采集 |
+| 文件/汇聚 | 无返回值 `write` | `IByteSink::write/finish` 返回 `Result`；`FileSink::create(path)`；`NullSink` | `finish` 幂等，失败保留根因 |
+| 工厂 | `PipelineSpec` 仅开关与默认尺寸 | `PipelineSpec::targetSize`（`optional<OutputSize>`）；静态校验前置 | 校验失败不分配帧池/不打开设备/不建文件 |
+| 流水线 | `stop()` 仅优雅停止 | `stop(StopMode, Duration)`、`requestStop()`、`stats()`、`lastError()` | 保留 `stop()` 兼容入口；新增统计与首错查询 |
+| 饱和输出 | 原始帧不可直通 | 无编码时 `OutputItem = FramePtr` 直接移交所有权 | 直通队列满时内存有界，引用全部释放后归还帧池 |
+
+### 验证状态
+
+- **已完成（本地 Windows/MinGW GCC 13.1，可移植测试手工编译运行）**：8 个可移植测试共 78 个用例全部通过
+  （帧池/帧布局、有界队列、重试、文件 sink、RTP 打包、配置校验与计划推导、位图叠加、Pipeline 集成含
+  Drain/Abort/恢复/统计核对）。CMake 安装、导出与 `find_package` 脚本使用最小模拟工程验证：动态库消费者
+  无需 FFmpeg 即可配置链接运行，静态安装下仅用 `camera_toolkit::core` 可配置，静态完整库缺 FFmpeg 时给出提示。
+- **待验证（需 Linux 主机 / 真实 FFmpeg / 板卡）**：
+  - Linux 完整构建与全量测试（V4L2、SocketTransport、FFmpeg 实现）：`cmake -B build -DBUILD_TESTS=ON && cmake --build build -j && ctest --test-dir build --output-on-failure`
+  - 真实 FFmpeg 环境编码尾帧计数与 RTP 重组解码
+  - 独立 ASan / TSan 构建与测试
+  - ARM64 交叉构建（`aarch64-linux-gnu` 工具链）
+  - A12 真机验收：同格式拔插恢复、格式不兼容明确退出，记录板型/输入/运行时长/帧率/丢帧/延迟分位数/CPU/RSS/池高水位/停机耗时
 
 ## 支持的格式
 

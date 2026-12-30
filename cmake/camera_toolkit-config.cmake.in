@@ -7,6 +7,12 @@
 #   target_link_libraries(your_target PRIVATE camera_toolkit::camera_toolkit)
 #   # 仅需核心/领域头（不链接 FFmpeg）：
 #   target_link_libraries(your_target PRIVATE camera_toolkit::core)
+#
+# 依赖说明：
+#   - Threads：公共依赖（core 接口链接），始终查找
+#   - FFmpeg：仅当安装的是静态库时需要（PRIVATE 链接依赖会以 LINK_ONLY 形式
+#     进入静态库的 INTERFACE_LINK_LIBRARIES）；动态库消费者与仅用 core 的
+#     消费者无需 FFmpeg 开发包 / pkg-config
 # ==============================================================================
 
 include(CMakeFindDependencyMacro)
@@ -14,11 +20,33 @@ include(CMakeFindDependencyMacro)
 # 公共传播依赖：camera_toolkit::core 的接口链接了 Threads::Threads
 find_dependency(Threads)
 
-# FFmpeg 为 PRIVATE 依赖：动态库消费者无需；静态库消费者链接期需要。
-# 以 IMPORTED_TARGET 方式重建 PkgConfig::FFMPEG，供导出目标（静态链接接口）引用。
-find_dependency(PkgConfig)
-pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavcodec libavutil libswscale)
-
 include("${CMAKE_CURRENT_LIST_DIR}/camera_toolkit-targets.cmake")
+
+# 判断导出的完整库目标是否携带 FFmpeg 链接依赖（静态库会，动态库不会）
+set(_camera_toolkit_needs_ffmpeg FALSE)
+if(TARGET camera_toolkit::camera_toolkit)
+    get_target_property(_camera_toolkit_iface camera_toolkit::camera_toolkit
+        INTERFACE_LINK_LIBRARIES)
+    if(_camera_toolkit_iface MATCHES "PkgConfig::FFMPEG")
+        set(_camera_toolkit_needs_ffmpeg TRUE)
+    endif()
+    unset(_camera_toolkit_iface)
+endif()
+
+if(_camera_toolkit_needs_ffmpeg)
+    # 静态库消费者完整链接时需要 FFmpeg；使用 QUIET 查找，避免仅消费 core 的
+    # 工程因缺少 FFmpeg 开发包而在配置阶段失败
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(FFMPEG QUIET IMPORTED_TARGET libavcodec libavutil libswscale)
+    endif()
+    if(NOT TARGET PkgConfig::FFMPEG)
+        message(STATUS
+            "camera_toolkit: static library requires FFmpeg pkg-config modules "
+            "(libavcodec, libavutil, libswscale) for full-library consumers; "
+            "core-only consumers are unaffected")
+    endif()
+endif()
+unset(_camera_toolkit_needs_ffmpeg)
 
 check_required_components(camera_toolkit)

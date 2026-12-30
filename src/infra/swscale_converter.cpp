@@ -1,10 +1,15 @@
 /**
  * @file swscale_converter.cpp
  * @brief SwscaleConverter 的 PIMPL 实现（基于 FFmpeg swscale）
+ *
+ * 输入直接按 VideoFrameView 的平面布局（offset/stride/有效字节）读取，不要求紧凑排列；
+ * 输出写入帧池帧，并按 ConverterParams.pad 生成带行尾填充的平面布局。
  */
 #include "camera_toolkit/infra/swscale_converter.h"
 
-#include <cstring>
+#include <algorithm>
+#include <climits>
+#include <cstdint>
 #include <string>
 
 #include "camera_toolkit/core/logger.h"
@@ -12,49 +17,73 @@
 
 namespace camera_toolkit {
 
-/**
- * @brief SwscaleConverter 的 PIMPL 实现
- *
- * 持有 swscale 上下文与源帧/源缓冲；目标帧内存由帧池提供，故仅缓存目标格式与
- * 尺寸信息，转换时把帧池帧的内存作为 sws_scale 的目标平面。
- */
+namespace {
+
+/** @brief 校验输入帧视图的平面布局（格式已匹配后调用） */
+bool validateInputLayout(const VideoFrameView& input, FrameFormat expected) {
+  if (input.format != expected) return false;
+  const std::size_t count = planeCountFor(expected.pixelFormat);
+  if (count == 0 || input.planeCount != count) return false;
+  for (std::size_t i = 0; i < count; ++i) {
+    const PlaneView& p = input.planes[i];
+    if (p.data == nullptr) return false;
+    if (p.stride > static_cast<std::size_t>(INT_MAX)) return false;
+    const std::size_t rowBytes = planeRowBytes(expected.pixelFormat, expected.width, i);
+    const std::size_t rows = planeRows(expected.pixelFormat, expected.height, i);
+    if (rows == 0 || rowBytes == 0) return false;
+    if (p.stride < rowBytes) return false;
+    if ((rows - 1) * p.stride + rowBytes > p.bytes) return false;
+  }
+  return true;
+}
+
+}  // namespace
+
 class SwscaleConverter::Impl {
  public:
-  SwsContext* swsCtx_ = nullptr;                /**< swscale 缩放上下文 */
-  AVFrame* srcFrame_ = nullptr;                 /**< 源帧（描述输入平面布局） */
-  uint8_t* srcBuffer_ = nullptr;                /**< 源缓冲区（承接输入拷贝） */
-  int srcBufferSize_ = 0;                       /**< 源缓冲区字节数 */
-  int dstBufferSize_ = 0;                       /**< 目标帧字节数 */
-  AVPixelFormat inAVFormat_ = AV_PIX_FMT_NONE;  /**< 输入 FFmpeg 格式 */
-  AVPixelFormat outAVFormat_ = AV_PIX_FMT_NONE; /**< 输出 FFmpeg 格式 */
-  ConverterParams params_;                      /**< 转换参数 */
-  std::shared_ptr<FramePool> pool_;             /**< 输出帧池 */
+  SwsContext* swsCtx_ = nullptr;
+  AVPixelFormat inAVFormat_ = AV_PIX_FMT_NONE;
+  AVPixelFormat outAVFormat_ = AV_PIX_FMT_NONE;
+  ConverterParams params_;
+  std::shared_ptr<FramePool> pool_;
+  FrameFormat inFormat_{};
+  FrameFormat outFormat_{};
+  std::array<PlaneLayout, kMaxFramePlanes> outLayout_{};
+  std::size_t outTotalBytes_ = 0;
 
-  Impl() = default;
-
-  /**
-   * @brief 析构：按分配逆序释放 FFmpeg 资源
-   */
   ~Impl() {
-    if (srcBuffer_) av_free(srcBuffer_);
-    if (srcFrame_) av_frame_free(&srcFrame_);
     if (swsCtx_) sws_freeContext(swsCtx_);
-
     log::info("SwscaleConverter closed");
   }
 };
-
-// ============================================================================
-// 工厂与公共接口实现
-// ============================================================================
 
 Result<std::unique_ptr<SwscaleConverter>> SwscaleConverter::create(const ConverterParams& params,
                                                                    std::shared_ptr<FramePool> pool) {
   const AVPixelFormat inAVFormat = toAVPixelFormat(params.inPixelFormat);
   const AVPixelFormat outAVFormat = toAVPixelFormat(params.outPixelFormat);
-
   if (inAVFormat == AV_PIX_FMT_NONE || outAVFormat == AV_PIX_FMT_NONE) {
     return makeError(ErrorCode::UnsupportedFormat, "unsupported pixel format for swscale conversion");
+  }
+  if (!pool) {
+    return makeError(ErrorCode::InvalidArgument, "converter requires an output frame pool");
+  }
+  if (params.pad < 0) {
+    return makeError(ErrorCode::InvalidArgument, "converter pad must not be negative");
+  }
+
+  const FrameFormat inFormat{params.inPixelFormat, params.inWidth, params.inHeight};
+  const FrameFormat outFormat{params.outPixelFormat, params.outWidth, params.outHeight};
+  if (!isValidFormat(inFormat) || !isValidFormat(outFormat)) {
+    return makeError(ErrorCode::InvalidArgument, "converter input/output format is invalid");
+  }
+
+  std::array<PlaneLayout, kMaxFramePlanes> outLayout{};
+  std::size_t outTotalBytes = 0;
+  if (!makePaddedLayout(outFormat, static_cast<std::size_t>(params.pad), outLayout, &outTotalBytes)) {
+    return makeError(ErrorCode::InvalidArgument, "converter output layout calculation overflow");
+  }
+  if (pool->capacityBytes() < outTotalBytes) {
+    return makeError(ErrorCode::InvalidArgument, "frame pool capacity smaller than destination frame size");
   }
 
   auto impl = std::make_unique<Impl>();
@@ -62,39 +91,18 @@ Result<std::unique_ptr<SwscaleConverter>> SwscaleConverter::create(const Convert
   impl->pool_ = std::move(pool);
   impl->inAVFormat_ = inAVFormat;
   impl->outAVFormat_ = outAVFormat;
+  impl->inFormat_ = inFormat;
+  impl->outFormat_ = outFormat;
+  impl->outLayout_ = outLayout;
+  impl->outTotalBytes_ = outTotalBytes;
 
-  // 创建缩放上下文
   impl->swsCtx_ = sws_getContext(params.inWidth, params.inHeight, inAVFormat, params.outWidth, params.outHeight,
                                  outAVFormat, SWS_BILINEAR, nullptr, nullptr, nullptr);
   if (!impl->swsCtx_) {
     return makeError(ErrorCode::ConvertFailed, "failed to create scale context");
   }
 
-  // 分配源帧（析构 impl 时会自动回收上面已分配的 swsCtx_）
-  impl->srcFrame_ = av_frame_alloc();
-  if (!impl->srcFrame_) {
-    return makeError(ErrorCode::ConvertFailed, "failed to allocate source frame");
-  }
-
-  impl->srcBufferSize_ = av_image_get_buffer_size(inAVFormat, params.inWidth, params.inHeight, 1);
-  impl->srcBuffer_ = static_cast<uint8_t*>(av_malloc(impl->srcBufferSize_));
-  if (!impl->srcBuffer_) {
-    return makeError(ErrorCode::ConvertFailed, "failed to allocate source buffer");
-  }
-
-  av_image_fill_arrays(impl->srcFrame_->data, impl->srcFrame_->linesize, impl->srcBuffer_, inAVFormat, params.inWidth,
-                       params.inHeight, 1);
-
-  // 目标缓冲区来自帧池，此处仅计算所需字节数并校验池容量
-  impl->dstBufferSize_ = av_image_get_buffer_size(outAVFormat, params.outWidth, params.outHeight, 1);
-
-  if (impl->pool_->capacityBytes() < static_cast<size_t>(impl->dstBufferSize_)) {
-    return makeError(ErrorCode::InvalidArgument, "frame pool capacity smaller than destination frame size");
-  }
-
   log::info("SwscaleConverter opened");
-
-  // 私有构造，无法用 make_unique
   return std::unique_ptr<SwscaleConverter>(new SwscaleConverter(std::move(impl)));
 }
 
@@ -102,40 +110,51 @@ SwscaleConverter::SwscaleConverter(std::unique_ptr<Impl> impl) : impl_(std::move
 
 SwscaleConverter::~SwscaleConverter() = default;
 
-Result<FramePtr> SwscaleConverter::convert(const FrameView& input) {
+Result<FramePtr> SwscaleConverter::convert(const VideoFrameView& input) {
   Impl& d = *impl_;
-
-  // 只要求输入不小于紧凑尺寸；容忍 V4L2 sizeimage 的尾部对齐填充，仅取所需字节。
-  if (static_cast<int>(input.size) < d.srcBufferSize_) {
-    return makeError(ErrorCode::InvalidArgument, "input too small: need " + std::to_string(d.srcBufferSize_) +
-                                                     ", got " + std::to_string(input.size));
+  if (input.format != d.inFormat_) {
+    return makeError(ErrorCode::InvalidArgument, "input frame format does not match converter input");
+  }
+  if (!validateInputLayout(input, d.inFormat_)) {
+    return makeError(ErrorCode::InvalidArgument, "input frame plane layout is invalid");
   }
 
-  std::memcpy(d.srcBuffer_, input.data, static_cast<size_t>(d.srcBufferSize_));
-
-  // 从帧池获取输出帧（带超时：与采集侧一致的背压语义，池空/关闭/超时返回 nullptr，
-  // 避免处理线程无限阻塞；上层按 OutOfBuffers（Transient）丢帧重试）
   FramePtr frame = d.pool_->acquireFor(d.params_.acquireTimeout);
   if (!frame) {
     return makeError(ErrorCode::OutOfBuffers, "frame pool exhausted");
   }
 
-  // 目标平面指针本次转换绑定到帧池帧内存（内存跨帧复用，可接受）
-  uint8_t* dstData[4] = {nullptr, nullptr, nullptr, nullptr};
-  int dstLinesize[4] = {0, 0, 0, 0};
-  av_image_fill_arrays(dstData, dstLinesize, frame->data(), d.outAVFormat_, d.params_.outWidth, d.params_.outHeight, 1);
+  frame->setFormat(d.outFormat_);
+  if (!frame->setPlaneLayout(planeCountFor(d.outFormat_.pixelFormat), d.outLayout_)) {
+    return makeError(ErrorCode::InvalidArgument, "output frame pool capacity is insufficient for layout");
+  }
+  frame->setSize(d.outTotalBytes_);
 
-  sws_scale(d.swsCtx_, d.srcFrame_->data, d.srcFrame_->linesize, 0, d.params_.inHeight, dstData, dstLinesize);
+  const uint8_t* srcSlice[4] = {nullptr, nullptr, nullptr, nullptr};
+  int srcStride[4] = {0, 0, 0, 0};
+  uint8_t* dstSlice[4] = {nullptr, nullptr, nullptr, nullptr};
+  int dstStride[4] = {0, 0, 0, 0};
+  const std::size_t inPlanes = planeCountFor(d.inFormat_.pixelFormat);
+  const std::size_t outPlanes = planeCountFor(d.outFormat_.pixelFormat);
+  for (std::size_t i = 0; i < inPlanes; ++i) {
+    srcSlice[i] = input.planes[i].data;
+    srcStride[i] = static_cast<int>(input.planes[i].stride);
+  }
+  for (std::size_t i = 0; i < outPlanes; ++i) {
+    dstSlice[i] = frame->data() + d.outLayout_[i].offset;
+    dstStride[i] = static_cast<int>(d.outLayout_[i].stride);
+  }
 
-  frame->setSize(static_cast<size_t>(d.dstBufferSize_));
-  frame->setFormat(outputFormat());
-  frame->setPts(input.pts);
+  const int written = sws_scale(d.swsCtx_, srcSlice, srcStride, 0, d.params_.inHeight, dstSlice, dstStride);
+  if (written != d.params_.inHeight) {
+    return makeError(ErrorCode::ConvertFailed, "sws_scale failed");
+  }
 
+  frame->setTime(input.time);
+  frame->setCaptureSequence(input.captureSequence);
   return frame;
 }
 
-FrameFormat SwscaleConverter::outputFormat() const {
-  return FrameFormat{impl_->params_.outPixelFormat, impl_->params_.outWidth, impl_->params_.outHeight};
-}
+FrameFormat SwscaleConverter::outputFormat() const { return impl_->outFormat_; }
 
 }  // namespace camera_toolkit

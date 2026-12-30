@@ -9,8 +9,9 @@
 
 ## 前置
 
-需已安装 FFmpeg 开发包（`find_package` 的包配置会 `pkg_check_modules` 校验其存在，
-以支持静态库消费者的链接期需求）：
+- 构建并安装库本身需要 FFmpeg 开发包（见仓库根 README）。
+- 包配置按需查找 FFmpeg：链接**动态库**或仅使用 `camera_toolkit::core` 的消费者无需 FFmpeg 开发包与
+  `pkg-config`；链接**静态库**的完整库消费者需要：
 
 ```bash
 sudo apt-get install pkg-config libavcodec-dev libswscale-dev libavutil-dev
@@ -33,7 +34,17 @@ cmake --build build-consumer -j
 ./build-consumer/use_pipeline    # 完整库：无摄像头时打印装配错误并正常退出（返回 0）
 ```
 
-配置阶段应看到：`camera_toolkit found via find_package: version 2.1.0`。
+配置阶段应看到：`camera_toolkit found via find_package: version 3.0.0`。
+
+### 静态库安装变体
+
+```bash
+cmake -S <repo-root> -B build-static -DBUILD_SHARED_LIBS=OFF
+cmake --build build-static -j
+cmake --install build-static --prefix /tmp/ct-install-static
+cmake -S examples/consumer -B build-consumer-static -DCMAKE_PREFIX_PATH=/tmp/ct-install-static
+cmake --build build-consumer-static -j
+```
 
 ## 两种构建模式
 

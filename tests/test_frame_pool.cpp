@@ -4,6 +4,8 @@
  */
 #include <gtest/gtest.h>
 
+#include <array>
+#include <cstring>
 #include <thread>
 #include <vector>
 
@@ -72,23 +74,93 @@ TEST(FramePoolTest, CloseWakesBlockedAcquire) {
 }
 
 TEST(FramePoolTest, FrameBufferReadWriteRoundTrip) {
-  auto pool = FramePool::create(64, 1);
+  auto pool = FramePool::create(96, 1);
   auto f = pool->acquire();
   ASSERT_TRUE(f);
-  ASSERT_GE(f->capacity(), 64u);
+  ASSERT_GE(f->capacity(), 96u);
 
   f->data()[0] = 0xAB;
   f->data()[63] = 0xCD;
-  f->setSize(64);
+  f->data()[95] = 0xEE;
+  f->setSize(96);
   f->setFormat(FrameFormat{PixelFormat::YUV420, 8, 8});
-  f->setPts(42);
+  f->setTime(MediaTime{42, 1, 30});
+  f->setCaptureSequence(7);
 
-  FrameView v = f->view();
-  EXPECT_EQ(v.size, 64u);
-  EXPECT_EQ(v.pts, 42);
-  EXPECT_EQ(v.data[0], 0xAB);
-  EXPECT_EQ(v.data[63], 0xCD);
+  VideoFrameView v = videoView(*f);
   EXPECT_EQ(v.format.pixelFormat, PixelFormat::YUV420);
+  EXPECT_EQ(v.format.width, 8);
+  EXPECT_EQ(v.format.height, 8);
+  EXPECT_EQ(v.planeCount, 3u);
+  EXPECT_EQ(v.planes[0].bytes, 64u);
+  EXPECT_EQ(v.planes[0].stride, 8u);
+  EXPECT_EQ(v.planes[1].bytes, 16u);
+  EXPECT_EQ(v.planes[2].bytes, 16u);
+  EXPECT_EQ(v.time.pts, 42);
+  EXPECT_EQ(v.time.num, 1);
+  EXPECT_EQ(v.time.den, 30);
+  EXPECT_EQ(v.captureSequence, 7u);
+  EXPECT_EQ(v.planes[0].data[0], 0xAB);
+  EXPECT_EQ(v.planes[0].data[63], 0xCD);
+  EXPECT_EQ(f->pts(), 42);
+}
+
+TEST(FramePoolTest, SupportsPaddedPlaneLayoutWithSentinelSpace) {
+  auto pool = FramePool::create(256, 1);
+  auto f = pool->acquire();
+  ASSERT_TRUE(f);
+  const FrameFormat fmt{PixelFormat::YUV420, 8, 8};
+  f->setFormat(fmt);
+  std::array<PlaneLayout, kMaxFramePlanes> layout{};
+  std::size_t total = 0;
+  ASSERT_TRUE(makePaddedLayout(fmt, 2, layout, &total));
+  EXPECT_EQ(layout[0].stride, 10u);          // 8 + pad 2
+  EXPECT_EQ(layout[0].bytes, size_t(7 * 10 + 8));    // 最后一行不要求尾部填充
+  EXPECT_EQ(layout[1].stride, 6u);           // 4 + pad 2
+  EXPECT_EQ(layout[1].bytes, size_t(3 * 6 + 4));     // 22
+  EXPECT_EQ(layout[2].offset, layout[0].bytes + layout[1].bytes);
+  EXPECT_EQ(total, 78u + 22u + 22u);
+  ASSERT_TRUE(f->setPlaneLayout(3, layout));
+
+  // 用哨兵填充整帧，验证行尾填充区可被单独检查且不改动有效像素布局
+  std::memset(f->data(), 0xEE, total);
+  f->setSize(total);
+  VideoFrameView v = videoView(*f);
+  ASSERT_EQ(v.planeCount, 3u);
+  EXPECT_EQ(v.planes[0].stride, 10u);
+  EXPECT_EQ(v.planes[0].bytes, 78u);
+  // 第二行起始 = offset + stride
+  f->data()[10] = 0x11;
+  EXPECT_EQ(v.planes[0].data[10], 0x11);
+  // 第一行行尾填充保持哨兵
+  EXPECT_EQ(f->data()[8], 0xEE);
+  EXPECT_EQ(f->data()[9], 0xEE);
+}
+
+TEST(FramePoolTest, RejectsInvalidPlaneLayout) {
+  auto pool = FramePool::create(64, 1);
+  auto f = pool->acquire();
+  ASSERT_TRUE(f);
+  const FrameFormat fmt{PixelFormat::YUV420, 8, 8};
+  f->setFormat(fmt);
+  ASSERT_EQ(f->planeCount(), 3u);
+  const PlaneLayout original = f->planeLayout(0);
+
+  // stride 小于行字节
+  std::array<PlaneLayout, kMaxFramePlanes> bad{};
+  ASSERT_TRUE(makeCompactLayout(fmt, bad));
+  bad[0].stride = 7;
+  EXPECT_FALSE(f->setPlaneLayout(3, bad));
+  // 平面重叠
+  bad[0].stride = 8;
+  bad[1].offset = 0;
+  EXPECT_FALSE(f->setPlaneLayout(3, bad));
+  // 超出池容量
+  bad[1].offset = 64;
+  EXPECT_FALSE(f->setPlaneLayout(3, bad));
+  // 失败后保持原布局
+  EXPECT_EQ(f->planeLayout(0).stride, original.stride);
+  EXPECT_EQ(f->planeLayout(0).bytes, original.bytes);
 }
 
 TEST(FramePoolTest, ReleaseAfterPoolClosedDoesNotCrash) {

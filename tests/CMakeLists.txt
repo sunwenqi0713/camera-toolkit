@@ -32,6 +32,10 @@ endfunction()
 add_ct_test(test_rtp_packetizer)
 add_ct_test(test_bitmap_overlay)
 add_ct_test(test_pipeline)
+add_ct_test(test_factory_validation)
+# 配置校验测试需要内部校验头文件
+target_include_directories(test_factory_validation PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_core_test(test_file_sink)
 
 add_core_test(test_bounded_queue)
 add_core_test(test_frame_pool)

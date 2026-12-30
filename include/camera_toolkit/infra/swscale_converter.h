@@ -31,8 +31,8 @@ class SwscaleConverter : public IFrameConverter {
 
   ~SwscaleConverter() override;
 
-  /** @brief 转换一帧，输出来自帧池的拥有型帧 */
-  Result<FramePtr> convert(const FrameView& input) override;
+  /** @brief 按输入帧的平面布局转换一帧，输出来自帧池的拥有型帧 */
+  Result<FramePtr> convert(const VideoFrameView& input) override;
 
   /** @brief 输出帧格式 */
   FrameFormat outputFormat() const override;

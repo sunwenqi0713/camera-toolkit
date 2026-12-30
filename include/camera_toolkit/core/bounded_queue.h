@@ -46,21 +46,25 @@ class BoundedQueue {
    */
   bool push(T item, const StopToken& st, bool* dropped = nullptr) {
     if (dropped) *dropped = false;
-    std::unique_lock<std::mutex> lk(mutex_);
+    T evicted{};
+    {
+      std::unique_lock<std::mutex> lk(mutex_);
+      if (closed_ || cancelled_ || st.stop_requested()) return false;
 
-    if (policy_ == OverflowPolicy::Block) {
-      notFull_.wait(lk, [&] { return closed_ || st.stop_requested() || queue_.size() < capacity_; });
-      if (closed_ || st.stop_requested()) return false;
-    } else {  // DropOldest
-      if (queue_.size() >= capacity_) {
-        queue_.pop_front();
-        if (dropped) *dropped = true;
+      if (policy_ == OverflowPolicy::Block) {
+        notFull_.wait(lk, [&] { return closed_ || cancelled_ || st.stop_requested() || queue_.size() < capacity_; });
+        if (closed_ || cancelled_ || st.stop_requested()) return false;
+      } else {  // DropOldest：先确认仍可写入，再淘汰最旧元素
+        if (queue_.size() >= capacity_) {
+          evicted = std::move(queue_.front());
+          queue_.pop_front();
+          if (dropped) *dropped = true;
+        }
       }
-      if (closed_) return false;
-    }
 
-    queue_.push_back(std::move(item));
-    lk.unlock();
+      queue_.push_back(std::move(item));
+    }
+    (void)evicted;  // 仅 DropOldest 路径写入，锁外析构
     notEmpty_.notify_one();
     return true;
   }
@@ -68,13 +72,13 @@ class BoundedQueue {
   /**
    * @brief 出队（阻塞）
    * @param st 停止令牌
-   * @return 元素；队列关闭且已排空、或收到停止请求时返回 nullopt
+   * @return 元素；队列被取消、收到停止请求、或关闭且已排空时返回 nullopt
    */
   std::optional<T> pop(const StopToken& st) {
     std::unique_lock<std::mutex> lk(mutex_);
-    notEmpty_.wait(lk, [&] { return closed_ || st.stop_requested() || !queue_.empty(); });
+    notEmpty_.wait(lk, [&] { return cancelled_ || closed_ || st.stop_requested() || !queue_.empty(); });
 
-    if (st.stop_requested()) return std::nullopt;
+    if (cancelled_ || st.stop_requested()) return std::nullopt;
     if (queue_.empty()) return std::nullopt;  // closed 且排空
 
     T item = std::move(queue_.front());
@@ -94,9 +98,29 @@ class BoundedQueue {
     notFull_.notify_all();
   }
 
+  /** @brief 取消队列：拒绝写入、丢弃残留元素并立即唤醒等待者（Abort 语义） */
+  void cancel() {
+    std::deque<T> discarded;
+    {
+      std::lock_guard<std::mutex> lk(mutex_);
+      cancelled_ = true;
+      closed_ = true;
+      discarded.swap(queue_);
+    }
+    notEmpty_.notify_all();
+    notFull_.notify_all();
+    // discarded 在锁外析构，释放帧/编码数据引用
+  }
+
   size_t size() const {
     std::lock_guard<std::mutex> lk(mutex_);
     return queue_.size();
+  }
+
+  size_t capacity() const noexcept { return capacity_; }
+  bool cancelled() const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return cancelled_;
   }
 
  private:
@@ -107,6 +131,7 @@ class BoundedQueue {
   std::condition_variable notFull_;
   std::deque<T> queue_;
   bool closed_ = false;
+  bool cancelled_ = false;
 };
 
 }  // namespace camera_toolkit

@@ -4,7 +4,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(camera_toolkit
-    VERSION 2.1.0
+    VERSION 3.0.0
     DESCRIPTION "Camera toolkit for V4L2 capture and H.264/RTP streaming"
     LANGUAGES CXX
 )
@@ -80,7 +80,11 @@ set(camera_toolkit_SOURCES
     src/infra/socket_transport.cpp
     src/infra/bitmap_overlay.cpp
     src/application/pipeline.cpp
+    src/application/frame_processor.cpp
+    src/application/stream_output.cpp
     src/application/pipeline_factory.cpp
+    src/application/spec_validation.cpp
+    src/application/plan_resolution.cpp
 )
 
 add_library(camera_toolkit ${camera_toolkit_SOURCES})

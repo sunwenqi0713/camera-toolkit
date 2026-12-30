@@ -35,6 +35,9 @@ enum class ErrorCode {
   SendFailed,         /**< 发送失败 */
   InvalidArgument,    /**< 非法参数 */
   InvalidState,       /**< 非法状态转移 */
+  Cancelled,          /**< 主动取消（不算故障） */
+  WriteFailed,        /**< 文件/字节 sink 写入、刷新或关闭失败 */
+  PacketizeFailed,    /**< RTP 打包/码流解析失败 */
   Unknown             /**< 未分类错误 */
 };
 
@@ -58,6 +61,9 @@ inline const char* toString(ErrorCode code) {
     case ErrorCode::SendFailed: return "SendFailed";
     case ErrorCode::InvalidArgument: return "InvalidArgument";
     case ErrorCode::InvalidState: return "InvalidState";
+    case ErrorCode::Cancelled: return "Cancelled";
+    case ErrorCode::WriteFailed: return "WriteFailed";
+    case ErrorCode::PacketizeFailed: return "PacketizeFailed";
     case ErrorCode::Unknown: return "Unknown";
   }
   return "Unknown";
@@ -82,6 +88,7 @@ inline ErrorSeverity severityOf(ErrorCode code) {
     case ErrorCode::Again:
     case ErrorCode::OutOfBuffers:
     case ErrorCode::BufferOverflow:
+    case ErrorCode::Cancelled:
       return ErrorSeverity::Transient;
     case ErrorCode::DeviceError:
     case ErrorCode::EncodeFailed:
@@ -94,6 +101,8 @@ inline ErrorSeverity severityOf(ErrorCode code) {
     case ErrorCode::ConvertFailed:
     case ErrorCode::InvalidArgument:
     case ErrorCode::InvalidState:
+    case ErrorCode::WriteFailed:
+    case ErrorCode::PacketizeFailed:
     case ErrorCode::Unknown:
       return ErrorSeverity::Fatal;
   }

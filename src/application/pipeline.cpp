@@ -1,20 +1,19 @@
 /**
  * @file pipeline.cpp
- * @brief Pipeline 编排器实现：三线程分级流水线 + 分级错误恢复
- *
- * 错误处理遵循 core/error.h 的三级分类：
- *  - Transient   → 原地重试（不重建组件、不上报事件）；
- *  - Recoverable → 在故障阶段所属线程内按 RetryPolicy 退避恢复
- *                  （source.reset / encoder.reset / transport.reconnect），
- *                  预算耗尽才进入 Faulted；
- *  - Fatal       → 立即 Faulted。
- * 恢复过程通过 PipelineEvent 回调结构化上报，测试与上层可观测。
+ * @brief Pipeline 编排器实现：三线程 + 有界队列 + 启动回滚 + Drain/Abort + 阶段恢复
  */
 #include "camera_toolkit/application/pipeline.h"
 
+#include <algorithm>
 #include <chrono>
+#include <exception>
+#include <string>
+#include <vector>
 
 #include "camera_toolkit/core/logger.h"
+#include "frame_processor.h"
+#include "startup_gate.h"
+#include "stream_output.h"
 
 namespace camera_toolkit {
 
@@ -25,16 +24,21 @@ namespace {
  */
 bool pipelineGuard(PipelineState from, PipelineState to) {
   switch (to) {
-    case PipelineState::Running:
+    case PipelineState::Starting:
       return from == PipelineState::Configured;
+    case PipelineState::Running:
+      return from == PipelineState::Starting;
     case PipelineState::Draining:
       return from == PipelineState::Running;
+    case PipelineState::Stopping:
+      return from == PipelineState::Configured || from == PipelineState::Running ||
+             from == PipelineState::Draining || from == PipelineState::Starting;
     case PipelineState::Stopped:
-      return from == PipelineState::Draining || from == PipelineState::Faulted ||
-             from == PipelineState::Configured;
+      return from == PipelineState::Stopping;
     case PipelineState::Faulted:
-      return from == PipelineState::Running || from == PipelineState::Configured ||
-             from == PipelineState::Draining;
+      return from == PipelineState::Configured || from == PipelineState::Starting ||
+             from == PipelineState::Running || from == PipelineState::Draining ||
+             from == PipelineState::Stopping;
     default:
       return false;
   }
@@ -48,348 +52,550 @@ const char* stageName(PipelineStage stage) {
     case PipelineStage::Encoder: return "encoder";
     case PipelineStage::Packetizer: return "packetizer";
     case PipelineStage::Transport: return "transport";
+    case PipelineStage::Sink: return "sink";
   }
   return "unknown";
 }
 
 }  // namespace
 
+// ---------------------------------------------------------------------------
+// CompletionState
+// ---------------------------------------------------------------------------
+
+void Pipeline::CompletionState::mark(int index) {
+  {
+    std::lock_guard<std::mutex> lk(mutex);
+    if (index >= 0 && index < 3) done[index] = true;
+  }
+  cv.notify_all();
+}
+
+bool Pipeline::CompletionState::allDone() const {
+  return done[0] && done[1] && done[2];
+}
+
+bool Pipeline::CompletionState::waitAllUntil(Deadline deadline) {
+  std::unique_lock<std::mutex> lk(mutex);
+  return cv.wait_until(lk, deadline, [this] { return allDone(); });
+}
+
+// ---------------------------------------------------------------------------
+// 生命周期
+// ---------------------------------------------------------------------------
+
 Pipeline::Pipeline(PipelineComponents components, PipelineConfig config)
     : comps_(std::move(components)),
       config_(std::move(config)),
       rawQueue_(config_.rawQueueDepth, config_.rawPolicy),
-      encodedQueue_(config_.encodedQueueDepth, config_.encodedPolicy),
-      fsm_(PipelineState::Configured, pipelineGuard) {}
+      outputQueue_(config_.encodedQueueDepth, config_.encodedPolicy),
+      fsm_(PipelineState::Configured, pipelineGuard) {
+  auto emitEventSink = [this](PipelineEventType type, PipelineStage stage, const Error& err,
+                              int attempt) { emitEvent(type, stage, err, attempt); };
+  auto faultSink = [this](PipelineStage stage, const Error& err) { fault(stage, err); };
+  processor_ = std::make_unique<detail::FrameProcessor>(
+      config_, rawQueue_, outputQueue_, comps_.converter.get(), comps_.overlay.get(),
+      comps_.encoder.get(), abortRequested_, emitEventSink, faultSink);
+  output_ = std::make_unique<detail::StreamOutput>(
+      config_, outputQueue_, comps_.transport.get(), comps_.packetizer.get(), comps_.sink.get(),
+      abortRequested_, std::move(emitEventSink), std::move(faultSink), [this] {
+        if (processor_) processor_->requestKeyFrame();
+      });
+}
 
-Pipeline::~Pipeline() { stop(); }
+Pipeline::~Pipeline() noexcept {
+  try {
+    if (!stopCompleted_) {
+      (void)stop(StopMode::Abort, Duration{0});
+    }
+  } catch (...) {
+    // 析构不得抛出
+  }
+}
 
 PipelineState Pipeline::state() const { return fsm_.state(); }
 
 bool Pipeline::finished() const {
-  PipelineState s = fsm_.state();
+  const PipelineState s = fsm_.state();
   return s == PipelineState::Stopped || s == PipelineState::Faulted;
+}
+
+PipelineStats Pipeline::stats() const {
+  PipelineStats s;
+  const detail::FrameProcessorStats fp =
+      processor_ ? processor_->stats() : detail::FrameProcessorStats{};
+  const detail::StreamOutputStats so =
+      output_ ? output_->stats() : detail::StreamOutputStats{};
+  s.captured = captured_.load(std::memory_order_relaxed);
+  s.droppedRaw = droppedRaw_.load(std::memory_order_relaxed);
+  s.encoded = fp.encoded;
+  s.droppedAu = fp.droppedAu + so.droppedAu;
+  s.sentPackets = so.sentPackets;
+  s.sentBytes = so.sentBytes;
+  s.sourceRecoveries = sourceRecoveries_.load(std::memory_order_relaxed);
+  s.encoderRecoveries = fp.encoderRecoveries;
+  s.transportRecoveries = so.transportRecoveries;
+  s.rawDepth = rawQueue_.size();
+  s.outputDepth = outputQueue_.size();
+  return s;
+}
+
+std::optional<Error> Pipeline::lastError() const {
+  std::lock_guard<std::mutex> lk(errorMutex_);
+  return firstError_;
 }
 
 Result<void> Pipeline::start() {
   if (!comps_.source) {
     return makeError(ErrorCode::InvalidState, "pipeline has no video source");
   }
-  if (!fsm_.transition(PipelineState::Running)) {
+  if (fsm_.state() != PipelineState::Configured) {
     return makeError(ErrorCode::InvalidState, "pipeline cannot start from current state");
   }
-
-  auto r = comps_.source->start();
-  if (!r) {
-    fault(PipelineStage::Source, r.error());
-    return r.error();
+  if (!fsm_.transition(PipelineState::Starting)) {
+    return makeError(ErrorCode::InvalidState, "pipeline cannot enter Starting");
   }
 
-  captureThread_ = StoppableThread([this](const StopToken& st) { captureLoop(st); });
-  processThread_ = StoppableThread([this](const StopToken& st) { processLoop(st); });
-  outputThread_ = StoppableThread([this](const StopToken& st) { outputLoop(st); });
+  gate_ = std::make_shared<detail::StartupGate>();
+
+  // 1) 先启动源；失败时不创建任何工作线程，也不 stop 未成功启动的源
+  if (!abortRequested_.load(std::memory_order_acquire)) {
+    auto r = comps_.source->start();
+    if (!r) {
+      fault(PipelineStage::Source, r.error());
+      return r.error();
+    }
+    sourceStarted_ = true;
+  } else {
+    gate_->cancel();
+  }
+
+  ThreadLauncher launcher = threadLauncher_;
+  if (!launcher) {
+    launcher = [](ThreadBody body) { return StoppableThread(std::move(body)); };
+  }
+
+  auto wrap = [this](int index, PipelineStage stage, ThreadBody body) -> ThreadBody {
+    auto gate = gate_;
+    return [this, gate, index, stage, body = std::move(body)](const StopToken& st) {
+      // 三个线程都在启动门后等待，防止句柄完成赋值前访问 this / fault
+      if (!gate->wait(st)) {
+        completion_.mark(index);
+        return;
+      }
+      try {
+        body(st);
+      } catch (const std::exception& e) {
+        fault(stage, makeError(ErrorCode::Unknown, std::string("worker thread exception: ") + e.what()));
+      } catch (...) {
+        fault(stage, makeError(ErrorCode::Unknown, "worker thread exception"));
+      }
+      completion_.mark(index);
+    };
+  };
+
+  auto rollback = [&](PipelineStage stage, const Error& cause) -> Result<void> {
+    // 2) 回滚：先唤醒/停止已创建线程并等待退出，再停止已成功启动的源；保留首个故障
+    abortRequested_.store(true, std::memory_order_release);
+    cancelAll();
+    captureThread_.join();
+    processThread_.join();
+    outputThread_.join();
+    threadsStarted_ = false;
+    if (sourceStarted_) {
+      comps_.source->stop();
+      sourceStarted_ = false;
+    }
+    fault(stage, cause);
+    return cause;
+  };
+
+  // 3) 创建线程：输出 → 处理 → 采集；任一线程创建抛异常时已有线程仍在启动门后等待
+  try {
+    const ThreadBody outputBody = [this](const StopToken& st) { output_->run(st); };
+    outputThread_ = launcher(wrap(2, PipelineStage::Transport, outputBody));
+    const ThreadBody processBody = [this](const StopToken& st) { processor_->run(st); };
+    processThread_ = launcher(wrap(1, PipelineStage::Encoder, processBody));
+    const ThreadBody captureBody = [this](const StopToken& st) { captureLoop(st); };
+    captureThread_ = launcher(wrap(0, PipelineStage::Source, captureBody));
+  } catch (const std::exception& e) {
+    return rollback(PipelineStage::Source,
+                    makeError(ErrorCode::Unknown, std::string("failed to create worker thread: ") + e.what()));
+  } catch (...) {
+    return rollback(PipelineStage::Source, makeError(ErrorCode::Unknown, "failed to create worker thread"));
+  }
+  threadsStarted_ = true;
+
+  // 4) 所有句柄保存完成后，在同一临界区复核取消、发布 Running 并打开启动门
+  const bool opened = gate_->tryOpen([this] { fsm_.transition(PipelineState::Running); });
+  if (!opened) {
+    return rollback(PipelineStage::Source, makeError(ErrorCode::Cancelled, "pipeline start cancelled"));
+  }
 
   log::info("Pipeline started");
   return ok();
 }
 
-void Pipeline::requestStop() {
-  // 唤醒所有可能阻塞的调用：帧池 acquire / 队列 pop/push
+void Pipeline::requestStop() noexcept {
+  abortRequested_.store(true, std::memory_order_release);
+  cancelAll();
+}
+
+void Pipeline::cancelAll() noexcept {
+  abortRequested_.store(true, std::memory_order_release);
+  if (gate_) gate_->cancel();
   for (auto& pool : comps_.pools) {
     if (pool) pool->close();
   }
-  rawQueue_.close();
-  encodedQueue_.close();
+  rawQueue_.cancel();
+  outputQueue_.cancel();
+  if (comps_.source) {
+    try {
+      comps_.source->cancel();
+    } catch (...) {
+    }
+  }
+  if (comps_.transport) {
+    try {
+      comps_.transport->cancel();
+    } catch (...) {
+    }
+  }
   captureThread_.request_stop();
   processThread_.request_stop();
   outputThread_.request_stop();
 }
 
-void Pipeline::stop() {
-  if (finished() && !captureThread_.joinable() && !processThread_.joinable() && !outputThread_.joinable()) {
-    return;  // 已停止且线程已回收
-  }
-
-  const bool faulted = (fsm_.state() == PipelineState::Faulted);
-  if (fsm_.state() == PipelineState::Running) {
-    fsm_.transition(PipelineState::Draining);
-  }
-
-  // 先停止采集线程：不再产生新帧
+void Pipeline::stopCapture() noexcept {
   captureThread_.request_stop();
-
-  if (faulted) {
-    // 故障中止：唤醒所有阻塞点并丢弃在途数据
-    requestStop();
+  if (comps_.source) {
+    try {
+      comps_.source->cancel();
+    } catch (...) {
+    }
   }
+}
+
+void Pipeline::stop() { (void)stop(StopMode::Drain, config_.drainBudget); }
+
+Result<void> Pipeline::stop(StopMode mode, Duration drainBudget) {
+  if (stopCompleted_) {
+    return stopFailure_ ? Result<void>(*stopFailure_) : ok();
+  }
+
+  PipelineState current = fsm_.state();
+  if (current == PipelineState::Configured) {
+    fsm_.transition(PipelineState::Stopping);
+    fsm_.transition(PipelineState::Stopped);
+    stopCompleted_ = true;
+    return ok();
+  }
+  if (current == PipelineState::Stopped) {
+    stopCompleted_ = true;
+    return ok();
+  }
+
+  const bool faulted = (current == PipelineState::Faulted) || faulted_.load();
+  const bool threadsAlive = threadsStarted_;
+  std::optional<Error> timeoutErr;
+
+  if (current == PipelineState::Starting) {
+    // 启动进行中被停止：直接取消（线程可能仍在启动门等待）
+    fsm_.transition(PipelineState::Stopping);
+    abortRequested_.store(true, std::memory_order_release);
+    cancelAll();
+    if (threadsAlive) {
+      completion_.waitAllUntil(std::chrono::steady_clock::now() + std::chrono::seconds(10));
+    }
+  } else if (faulted) {
+    // 故障回收：确保中止，等待已创建线程完成
+    abortRequested_.store(true, std::memory_order_release);
+    cancelAll();
+    if (threadsAlive) {
+      completion_.waitAllUntil(std::chrono::steady_clock::now() + std::chrono::seconds(10));
+    }
+  } else if (mode == StopMode::Abort || abortRequested_.load(std::memory_order_acquire)) {
+    if (current == PipelineState::Running || current == PipelineState::Starting) {
+      fsm_.transition(PipelineState::Stopping);
+    }
+    cancelAll();
+    if (threadsAlive) {
+      // Abort 忽略排空预算，但必须有界等待取消传播；超时后仍 join 等待底层调用返回
+      completion_.waitAllUntil(std::chrono::steady_clock::now() + std::chrono::seconds(10));
+    }
+  } else {
+    // Drain：停止采集但保持处理/输出运行以排空已入队数据与控制尾帧
+    if (current == PipelineState::Running) {
+      fsm_.transition(PipelineState::Draining);
+    }
+    const auto deadline = std::chrono::steady_clock::now() + drainBudget;
+    stopCapture();
+    bool allDone = true;
+    if (threadsAlive) {
+      allDone = completion_.waitAllUntil(deadline);
+    }
+    if (!allDone) {
+      timeoutErr = makeError(ErrorCode::Timeout, "drain budget exhausted, upgraded to abort");
+      abortRequested_.store(true, std::memory_order_release);
+      if (fsm_.state() == PipelineState::Draining) {
+        fsm_.transition(PipelineState::Stopping);
+      }
+      cancelAll();
+      completion_.waitAllUntil(std::chrono::steady_clock::now() + std::chrono::seconds(10));
+    }
+  }
+
+  // 线程完成标志已置位（或已中止），join 回收句柄
   captureThread_.join();
-
-  // 优雅排空：按 采集 → 处理 → 输出 的顺序关闭队列，下游取尽已入队数据后自然退出。
-  // （故障路径下队列已由 requestStop() 关闭且处理/输出线程已收到停止请求，pop 立即返回，等同丢弃。）
-  rawQueue_.close();
   processThread_.join();
-  encodedQueue_.close();
   outputThread_.join();
+  threadsStarted_ = false;
 
-  if (comps_.source) comps_.source->stop();
+  // 成功启动过的源只停止一次
+  if (sourceStarted_ && comps_.source) {
+    comps_.source->stop();
+    sourceStarted_ = false;
+  }
+  for (auto& pool : comps_.pools) {
+    if (pool) pool->close();
+  }
 
   if (fsm_.state() != PipelineState::Faulted) {
+    if (fsm_.state() == PipelineState::Draining) fsm_.transition(PipelineState::Stopping);
     fsm_.transition(PipelineState::Stopped);
   }
-  log::info("Pipeline stopped");
+
+  stopCompleted_ = true;
+
+  if (timeoutErr) {
+    {
+      std::lock_guard<std::mutex> lk(errorMutex_);
+      if (!firstError_) firstError_ = *timeoutErr;
+    }
+    stopFailure_ = timeoutErr;
+    return *timeoutErr;
+  }
+  if (fsm_.state() == PipelineState::Faulted) {
+    auto root = lastError();
+    if (root) {
+      stopFailure_ = root;
+      return *root;
+    }
+  }
+  return ok();
 }
 
 // ---------------------------------------------------------------------------
-// 错误恢复
+// 错误与事件
 // ---------------------------------------------------------------------------
 
 int64_t Pipeline::nowMillis() const {
   if (comps_.clock) return comps_.clock->nowMillis();
+  return steadyMillis();
+}
+
+int64_t Pipeline::steadyMillis() const {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
              std::chrono::steady_clock::now().time_since_epoch())
       .count();
 }
 
-void Pipeline::emitEvent(PipelineEventType type, PipelineStage stage, const Error& err, int attempt) {
+void Pipeline::emitEvent(PipelineEventType type, PipelineStage stage, const Error& err, int attempt) noexcept {
   if (!config_.onEvent) return;
   try {
     config_.onEvent(PipelineEvent{type, stage, err, attempt});
   } catch (...) {
-    log::warn("Pipeline event callback threw an exception (ignored)");
+    try {
+      log::warn("Pipeline event callback threw an exception (ignored)");
+    } catch (...) {
+    }
   }
 }
 
-void Pipeline::fault(PipelineStage stage, const Error& err) {
-  // 并发保护：多个工作线程可能同时失败，只有真正完成 Running/Draining → Faulted
-  // 转移的那一次才上报事件并请求停机，避免重复的 Faulted 事件与冗余唤醒。
+void Pipeline::fault(PipelineStage stage, const Error& err) noexcept {
+  // 并发保护：只有真正完成 → Faulted 转移的那一次才保存根因、唤醒阻塞点并上报事件
   if (!fsm_.transition(PipelineState::Faulted)) return;
-  log::error(std::string("Pipeline faulted at ") + stageName(stage) + ": " + err.message());
-  emitEvent(PipelineEventType::Faulted, stage, err);
-  requestStop();  // 通知其余线程退出（不在此 join，避免自 join 死锁）
-}
-
-bool Pipeline::recoverStage(const StopToken& st, PipelineStage stage, const Error& cause,
-                            const RetryPolicy& policy, const std::function<Result<void>()>& recoverFn) {
-  log::warn(std::string(stageName(stage)) + " error: " + cause.message() + ", entering recovery");
-  emitEvent(PipelineEventType::StageError, stage, cause);
-
-  Backoff backoff(policy);
-  Error lastError = cause;
-  while (!st.stop_requested()) {
-    auto delay = backoff.next();
-    if (!delay) {
-      log::error(std::string(stageName(stage)) + " recovery exhausted after " +
-                 std::to_string(backoff.attempt()) + " attempts");
-      emitEvent(PipelineEventType::RecoveryExhausted, stage, lastError, backoff.attempt());
-      return false;
-    }
-    if (!interruptibleSleep(st, *delay)) return false;  // 停机打断：由调用方判定，不 Faulted
-
-    emitEvent(PipelineEventType::RecoveryAttempt, stage, lastError, backoff.attempt());
-    auto r = recoverFn();
-    if (r) {
-      log::info(std::string(stageName(stage)) + " recovered after " + std::to_string(backoff.attempt()) +
-                " attempt(s)");
-      emitEvent(PipelineEventType::Recovered, stage, lastError, backoff.attempt());
-      return true;
-    }
-    lastError = r.error();
-    log::warn(std::string(stageName(stage)) + " recovery attempt " + std::to_string(backoff.attempt()) +
-              " failed: " + lastError.message());
+  faulted_.store(true, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lk(errorMutex_);
+    if (!firstError_) firstError_ = err;
   }
-  return false;
+  try {
+    log::error(std::string("Pipeline faulted at ") + stageName(stage) + ": " + err.message());
+  } catch (...) {
+  }
+  // 先保存状态并唤醒阻塞点，再在锁外通知用户
+  cancelAll();
+  emitEvent(PipelineEventType::Faulted, stage, err);
 }
 
 // ---------------------------------------------------------------------------
-// 线程体
+// 采集线程：源恢复（验证期 + 同一预算）
 // ---------------------------------------------------------------------------
 
 void Pipeline::captureLoop(const StopToken& st) {
-  while (!st.stop_requested()) {
-    auto r = comps_.source->nextFrame(config_.frameTimeout);
-    if (!r) {
-      const Error& err = r.error();
-      switch (severityOf(err.code)) {
-        case ErrorSeverity::Transient:
-          continue;  // 无数据 / 下游繁忙：稍后重试（背压）
-        case ErrorSeverity::Recoverable:
-          // 设备错误（如 USB 拔插）：重开设备，成功后继续采集
-          if (recoverStage(st, PipelineStage::Source, err, config_.sourceRetry,
-                           [this] { return comps_.source->reset(); })) {
-            continue;
-          }
-          if (!st.stop_requested()) fault(PipelineStage::Source, err);
-          return;
-        case ErrorSeverity::Fatal:
-          fault(PipelineStage::Source, err);
-          return;
-      }
-    }
+  struct RawCloseGuard {
+    BoundedQueue<FramePtr>& q;
+    ~RawCloseGuard() { q.close(); }
+  } guard{rawQueue_};
 
-    FramePtr frame = std::move(r).value();
+  const FrameFormat baseline = comps_.source->format();
+  std::uint64_t nextCaptureSeq = 0;
+  Backoff srcBackoff(config_.sourceRetry);
+  bool srcFailing = false;
+  Error srcLastErr;
+
+  auto pushFrame = [&](FramePtr frame) -> bool {
+    frame->setCaptureSequence(nextCaptureSeq++);
+    captured_.fetch_add(1, std::memory_order_relaxed);
     bool dropped = false;
-    if (!rawQueue_.push(std::move(frame), st, &dropped)) {
-      break;  // 队列关闭或收到停止
+    if (!rawQueue_.push(std::move(frame), st, &dropped)) return false;
+    if (dropped) {
+      droppedRaw_.fetch_add(1, std::memory_order_relaxed);
+      if (config_.debug) log::debug("raw queue: dropped oldest frame (backpressure)");
     }
-    if (dropped && config_.debug) log::debug("raw queue: dropped oldest frame (backpressure)");
-  }
-}
+    return true;
+  };
 
-void Pipeline::processLoop(const StopToken& st) {
-  while (true) {
-    auto item = rawQueue_.pop(st);
-    if (!item) break;  // 停止或队列排空
+  while (!st.stop_requested() && !abortRequested_.load(std::memory_order_acquire)) {
+    auto r = comps_.source->nextFrame(config_.frameTimeout);
+    if (r) {
+      if (st.stop_requested() || abortRequested_.load(std::memory_order_acquire)) return;
+      FramePtr frame = std::move(r).value();
+      if (!frame || !isValidFormat(frame->format()) ||
+          frame->planeCount() != planeCountFor(frame->format().pixelFormat)) {
+        fault(PipelineStage::Source, makeError(ErrorCode::InvalidArgument, "source returned invalid frame"));
+        return;
+      }
+      if (frame->format() != baseline) {
+        fault(PipelineStage::Source,
+              makeError(ErrorCode::UnsupportedFormat, "source format differs from negotiated format"));
+        return;
+      }
+      if (!pushFrame(std::move(frame))) return;
+      continue;
+    }
 
-    FramePtr working = std::move(*item);
+    Error err = r.error();
+    if (st.stop_requested() || abortRequested_.load(std::memory_order_acquire)) return;
+    if (err.code == ErrorCode::Cancelled) return;  // 取消请求：按停止处理，不进入恢复
 
-    // 转换
-    if (comps_.converter) {
-      auto r = comps_.converter->convert(working->view());
-      if (!r) {
-        if (severityOf(r.error().code) == ErrorSeverity::Transient) continue;
-        fault(PipelineStage::Converter, r.error());
+    const ErrorSeverity sev = severityOf(err.code);
+    if (sev == ErrorSeverity::Transient) {
+      continue;  // 无数据/池空：稍后重试
+    }
+    if (sev == ErrorSeverity::Fatal) {
+      fault(PipelineStage::Source, err);
+      return;
+    }
+
+    // Recoverable：进入/继续同一故障周期的恢复，预算在验证成功后才清零
+    if (!srcFailing) {
+      srcFailing = true;
+      srcLastErr = err;
+      srcBackoff.reset();
+      emitEvent(PipelineEventType::StageError, PipelineStage::Source, err);
+      log::warn("source error: " + err.message() + ", entering recovery");
+    } else {
+      srcLastErr = err;
+    }
+
+    bool recovered = false;
+    bool gaveUp = false;
+    bool stopped = false;
+    bool fatal = false;
+
+    while (!recovered && !gaveUp && !stopped && !fatal) {
+      auto delay = srcBackoff.next();
+      if (!delay) {
+        emitEvent(PipelineEventType::RecoveryExhausted, PipelineStage::Source, srcLastErr, srcBackoff.attempt());
+        log::error("source recovery exhausted after " + std::to_string(srcBackoff.attempt()) + " attempts");
+        gaveUp = true;
         break;
       }
-      working = std::move(r).value();
-    }
+      if (!interruptibleSleep(st, *delay, abortRequested_)) {
+        stopped = true;
+        break;
+      }
+      emitEvent(PipelineEventType::RecoveryAttempt, PipelineStage::Source, srcLastErr, srcBackoff.attempt());
 
-    // 时间戳叠加（原地修改 Y 平面）：失败仅降级为告警，不影响主链路
-    if (comps_.overlay) {
-      auto r = comps_.overlay->apply(*working);
-      if (!r) log::warn("overlay: " + r.error().message());
-    }
+      auto rr = comps_.source->reset(std::chrono::steady_clock::now() + config_.recoveryVerifyTimeout);
+      if (!rr) {
+        srcLastErr = rr.error();
+        log::warn("source reset failed: " + srcLastErr.message());
+        continue;  // 同一预算继续下一次尝试
+      }
 
-    if (comps_.encoder) {
-      auto r = comps_.encoder->encode(working->view());
-      if (!r) {
-        const Error& err = r.error();
-        switch (severityOf(err.code)) {
-          case ErrorSeverity::Transient:
-            continue;  // Again：编码器延迟，等下一帧
-          case ErrorSeverity::Recoverable:
-            // 重建编码器；当前帧丢弃，恢复后请求关键帧让码流可重新解码
-            if (recoverStage(st, PipelineStage::Encoder, err, config_.encoderRetry,
-                             [this] { return comps_.encoder->reset(); })) {
-              comps_.encoder->requestKeyFrame();
-              continue;
-            }
-            if (!st.stop_requested()) fault(PipelineStage::Encoder, err);
-            return;
-          case ErrorSeverity::Fatal:
-            fault(PipelineStage::Encoder, err);
-            return;
+      // reset 成功只进入验证期：需要首个布局合法的有效帧才 Recovered
+      const auto verifyDeadline = std::chrono::steady_clock::now() + config_.recoveryVerifyTimeout;
+      bool attemptFailed = false;
+      while (!recovered && !attemptFailed && !stopped && !fatal) {
+        if (st.stop_requested() || abortRequested_.load(std::memory_order_acquire)) {
+          stopped = true;
+          break;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= verifyDeadline) {
+          srcLastErr = makeError(ErrorCode::Timeout, "source verification timed out");
+          attemptFailed = true;
+          break;
+        }
+        auto remain = std::chrono::duration_cast<Duration>(verifyDeadline - now);
+        Duration wait = std::min(config_.frameTimeout, remain);
+        if (wait.count() <= 0) wait = Duration{1};
+
+        auto fr = comps_.source->nextFrame(wait);
+        if (fr) {
+          if (st.stop_requested() || abortRequested_.load(std::memory_order_acquire)) {
+            stopped = true;
+            break;
+          }
+          FramePtr f = std::move(fr).value();
+          if (!f || !isValidFormat(f->format()) || f->format() != baseline ||
+              f->planeCount() != planeCountFor(baseline.pixelFormat)) {
+            fault(PipelineStage::Source,
+                  makeError(ErrorCode::UnsupportedFormat,
+                            "source format changed after recovery; reassembly required"));
+            fatal = true;
+            break;
+          }
+          sourceRecoveries_.fetch_add(1, std::memory_order_relaxed);
+          emitEvent(PipelineEventType::Recovered, PipelineStage::Source, srcLastErr, srcBackoff.attempt());
+          log::info("source recovered after " + std::to_string(srcBackoff.attempt()) + " attempt(s)");
+          srcBackoff.reset();
+          srcFailing = false;
+          recovered = true;
+          if (!pushFrame(std::move(f))) {
+            stopped = true;
+          }
+        } else {
+          Error e = fr.error();
+          if (severityOf(e.code) == ErrorSeverity::Fatal) {
+            fault(PipelineStage::Source, e);
+            fatal = true;
+            break;
+          }
+          if (e.code == ErrorCode::Cancelled) {
+            stopped = true;
+            break;
+          }
+          if (severityOf(e.code) == ErrorSeverity::Recoverable) {
+            srcLastErr = e;
+            attemptFailed = true;  // 验证期失败：继续消耗同一预算
+            break;
+          }
+          // Transient（Timeout/OutOfBuffers）：在验证截止时间内继续尝试
         }
       }
-      EncodedFrame enc = std::move(r).value();
-      if (enc.empty()) continue;
-      if (!encodedQueue_.push(std::move(enc), st)) break;
-    } else {
-      // 无编码器：末级即（转换后的）帧字节，包装为 EncodedFrame 交给输出线程
-      EncodedFrame rawOut;
-      rawOut.data.assign(working->data(), working->data() + working->size());
-      rawOut.type = NalType::None;
-      rawOut.pts = working->pts();
-      if (!encodedQueue_.push(std::move(rawOut), st)) break;
-    }
-  }
-}
-
-void Pipeline::outputLoop(const StopToken& st) {
-  TransportRecovery recovery(config_.transportRetry);
-  while (true) {
-    auto item = encodedQueue_.pop(st);
-    if (!item) break;
-    if (!emitEncoded(*item, recovery)) return;  // 传输重试预算耗尽 → 已 Faulted
-  }
-}
-
-bool Pipeline::emitEncoded(const EncodedFrame& encoded, TransportRecovery& recovery) {
-  if (comps_.packetizer) {
-    comps_.packetizer->submit(encoded);
-    while (auto pkt = comps_.packetizer->next()) {
-      if (comps_.transport) {
-        if (!sendPacket(*pkt, recovery)) return false;
-      } else if (comps_.sink) {
-        comps_.sink->write(pkt->data.data(), pkt->data.size());
-      }
-    }
-  } else {
-    // 无打包器：直接输出编码/原始字节
-    if (comps_.transport) {
-      Packet p;
-      p.data = encoded.data;  // 拷贝为拥有型包
-      p.marker = true;
-      if (!sendPacket(p, recovery)) return false;
-    } else if (comps_.sink) {
-      comps_.sink->write(encoded.data.data(), encoded.data.size());
-    }
-  }
-  return true;
-}
-
-bool Pipeline::sendPacket(const Packet& packet, TransportRecovery& recovery) {
-  // 正常路径：直接发送；失败按严重级别处理
-  if (!recovery.degraded) {
-    auto r = comps_.transport->send(packet);
-    if (r) return true;
-
-    const Error& err = r.error();
-    if (severityOf(err.code) == ErrorSeverity::Fatal) {
-      fault(PipelineStage::Transport, err);
-      return false;
     }
 
-    // 进入降级：本包丢弃，按退避节奏安排首次重连（不阻塞输出线程，实时包过期即弃）
-    recovery.degraded = true;
-    recovery.lastError = err;
-    recovery.backoff.reset();
-    log::warn("transport send failed: " + err.message() + ", entering degraded mode");
-    emitEvent(PipelineEventType::StageError, PipelineStage::Transport, err);
-
-    auto delay = recovery.backoff.next();
-    if (!delay) {
-      emitEvent(PipelineEventType::RecoveryExhausted, PipelineStage::Transport, err);
-      fault(PipelineStage::Transport, err);
-      return false;
+    if (stopped || fatal) return;
+    if (gaveUp) {
+      fault(PipelineStage::Source, srcLastErr);
+      return;
     }
-    recovery.nextAttemptAtMs = nowMillis() + delay->count();
-    return true;
+    // recovered: 继续采集循环
   }
-
-  // 降级路径：未到重连时点则丢弃本包
-  if (nowMillis() < recovery.nextAttemptAtMs) return true;
-
-  emitEvent(PipelineEventType::RecoveryAttempt, PipelineStage::Transport, recovery.lastError,
-            recovery.backoff.attempt());
-  auto rc = comps_.transport->reconnect();
-  if (rc) {
-    // 重连成功后先验证发送；成功才宣告恢复，并请求关键帧让解码端尽快恢复画面
-    auto sr = comps_.transport->send(packet);
-    if (sr) {
-      log::info("transport reconnected after " + std::to_string(recovery.backoff.attempt()) + " attempt(s)");
-      emitEvent(PipelineEventType::Recovered, PipelineStage::Transport, recovery.lastError,
-                recovery.backoff.attempt());
-      recovery.degraded = false;
-      recovery.backoff.reset();
-      if (comps_.encoder) comps_.encoder->requestKeyFrame();
-      return true;
-    }
-    recovery.lastError = sr.error();
-  } else {
-    recovery.lastError = rc.error();
-  }
-
-  // 重连（或验证发送）失败：安排下一次尝试；预算耗尽 → Faulted
-  auto delay = recovery.backoff.next();
-  if (!delay) {
-    log::error("transport recovery exhausted after " + std::to_string(recovery.backoff.attempt()) +
-               " attempts");
-    emitEvent(PipelineEventType::RecoveryExhausted, PipelineStage::Transport, recovery.lastError,
-              recovery.backoff.attempt());
-    fault(PipelineStage::Transport, recovery.lastError);
-    return false;
-  }
-  recovery.nextAttemptAtMs = nowMillis() + delay->count();
-  return true;
 }
 
 }  // namespace camera_toolkit

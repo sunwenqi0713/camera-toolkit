@@ -4,6 +4,7 @@
  *
  * FileSink 依赖 <fstream>（故归属基础设施层）；NullSink 为无输出目标时的
  * 空实现，与 FileSink 成对提供，便于组合根按配置二选一。
+ * write/finish 均返回 Result：失败保留原始错误码（WriteFailed），不抛异常。
  */
 #pragma once
 
@@ -12,6 +13,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 
 #include "camera_toolkit/core/error.h"
@@ -24,32 +26,82 @@ namespace camera_toolkit {
  */
 class NullSink : public IByteSink {
  public:
-  void write(const uint8_t*, size_t) override {}
+  Result<void> write(const uint8_t*, size_t) override { return ok(); }
+  Result<void> finish() override { return ok(); }
 };
 
 /**
- * @brief 文件 sink（线程安全追加写）
+ * @brief 文件 sink（线程安全追加写，显式 finish 刷新并关闭）
  */
 class FileSink : public IByteSink {
  public:
   static Result<std::shared_ptr<FileSink>> create(const std::string& path) {
-    auto ofs = std::make_unique<std::ofstream>(path, std::ios::binary);
+    auto ofs = std::make_unique<std::ofstream>(path, std::ios::binary | std::ios::trunc);
     if (!ofs->is_open()) {
       return makeError(ErrorCode::InvalidArgument, "cannot open output file: " + path);
     }
-    return std::shared_ptr<FileSink>(new FileSink(std::move(ofs)));
+    return std::shared_ptr<FileSink>(new FileSink(std::move(ofs), path));
   }
 
-  void write(const uint8_t* data, size_t size) override {
-    if (!data || size == 0) return;
+  Result<void> write(const uint8_t* data, size_t size) override {
+    if (size == 0) return ok();
+    if (!data) {
+      return makeError(ErrorCode::WriteFailed, "write failed: null buffer for " + path_);
+    }
     std::lock_guard<std::mutex> lk(mutex_);
+    if (finished_) {
+      return makeError(ErrorCode::WriteFailed, "write after finish: " + path_);
+    }
+    if (!ofs_) {
+      return makeError(ErrorCode::WriteFailed, "file not open: " + path_);
+    }
     ofs_->write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
+    if (!ofs_->good()) {
+      return makeError(ErrorCode::WriteFailed, "write failed: " + path_);
+    }
+    return ok();
+  }
+
+  Result<void> finish() override {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (finished_) {
+      return finishError_ ? Result<void>(*finishError_) : ok();
+    }
+    finished_ = true;
+    if (!ofs_) {
+      finishError_ = makeError(ErrorCode::WriteFailed, "file not open: " + path_);
+      return *finishError_;
+    }
+    ofs_->flush();
+    const bool flushOk = ofs_->good();
+    ofs_->close();
+    const bool closeOk = !ofs_->fail();
+    if (!flushOk || !closeOk) {
+      finishError_ = makeError(ErrorCode::WriteFailed,
+                               std::string("finish failed (") + (flushOk ? "flush ok" : "flush failed") + ", " +
+                                   (closeOk ? "close ok" : "close failed") + "): " + path_);
+      return *finishError_;
+    }
+    return ok();
+  }
+
+  ~FileSink() override {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (ofs_ && !finished_) {
+      if (ofs_->is_open()) {
+        ofs_->flush();
+        ofs_->close();
+      }
+    }
   }
 
  private:
-  explicit FileSink(std::unique_ptr<std::ofstream> ofs) : ofs_(std::move(ofs)) {}
+  FileSink(std::unique_ptr<std::ofstream> ofs, std::string path) : ofs_(std::move(ofs)), path_(std::move(path)) {}
   std::unique_ptr<std::ofstream> ofs_;
+  std::string path_;
   std::mutex mutex_;
+  bool finished_ = false;
+  std::optional<Error> finishError_;
 };
 
 }  // namespace camera_toolkit

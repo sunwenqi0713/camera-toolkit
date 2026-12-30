@@ -1,15 +1,20 @@
 /**
  * @file pipeline.h
- * @brief 流水线编排器：取代旧 main() 里的巨型循环
+ * @brief 流水线编排器：三线程（采集/处理/输出）+ 有界队列背压 + 生命周期管理
  *
- * Pipeline 仅依赖领域接口（可注入 fake 测试），内部以三线程分级流水线
- * （采集 / 处理 / 输出）+ 有界队列背压运行，用 StoppableThread 管理生命周期，
- * 用 StateMachine 管理状态。各阶段组件均可选（对应旧的 -s 位掩码裁剪）。
+ * Pipeline 只依赖领域接口（可注入 fake 测试）。启动失败回滚、优雅排空、立即中止、
+ * 阶段恢复（源/编码器/传输）与统计均由本对象协调；处理侧与输出侧的具体职责分别
+ * 收敛在内部具体类 detail::FrameProcessor 与 detail::StreamOutput 中。
  */
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <vector>
 
 #include "camera_toolkit/core/bounded_queue.h"
@@ -21,10 +26,17 @@
 
 namespace camera_toolkit {
 
+namespace detail {
+class PipelineTestAccess;
+class StartupGate;
+class FrameProcessor;
+class StreamOutput;
+}  // namespace detail
+
 /**
  * @brief 流水线阶段标识（事件上报用）
  */
-enum class PipelineStage { Source, Converter, Overlay, Encoder, Packetizer, Transport };
+enum class PipelineStage { Source, Converter, Overlay, Encoder, Packetizer, Transport, Sink };
 
 /**
  * @brief 流水线运行事件类型
@@ -32,7 +44,7 @@ enum class PipelineStage { Source, Converter, Overlay, Encoder, Packetizer, Tran
 enum class PipelineEventType {
   StageError,        /**< 阶段出错，即将进入恢复流程 */
   RecoveryAttempt,   /**< 第 attempt 次恢复尝试开始 */
-  Recovered,         /**< 恢复成功，阶段回到正常运行 */
+  Recovered,         /**< 恢复成功（通过验证），阶段回到正常交付 */
   RecoveryExhausted, /**< 重试预算耗尽，流水线将进入 Faulted */
   Faulted,           /**< 流水线进入 Faulted 终态 */
 };
@@ -48,15 +60,37 @@ struct PipelineEvent {
 };
 
 /**
- * @brief 事件回调：在工作线程上同步调用，实现必须线程安全且不得阻塞
+ * @brief 事件回调：在工作线程上同步调用，实现必须线程安全且不得阻塞、不得调用 stop/析构
  */
 using PipelineEventCallback = std::function<void(const PipelineEvent&)>;
 
 /**
- * @brief 流水线组件集合（依赖注入的载体）
- *
- * source 必需；converter/overlay/encoder/packetizer/transport 可选（nullptr 表示跳过该阶段）。
- * 未配置 transport 时，末级字节写入 sink。
+ * @brief 停止模式
+ */
+enum class StopMode {
+  Drain, /**< 停止采集并排空处理/输出链路，超时转 Abort */
+  Abort  /**< 立即取消各阻塞点并丢弃在途数据 */
+};
+
+/**
+ * @brief 运行统计快照（原子加载，不保证跨字段严格同一瞬间）
+ */
+struct PipelineStats {
+  std::uint64_t captured = 0;          /**< 采集成功帧数 */
+  std::uint64_t droppedRaw = 0;        /**< 原始队列 DropOldest 实际淘汰帧数 */
+  std::uint64_t encoded = 0;           /**< 已交付的完整编码 AU 数 */
+  std::uint64_t droppedAu = 0;         /**< 输出侧丢弃的 AU 数（队列淘汰/降级/恢复过滤） */
+  std::uint64_t sentPackets = 0;       /**< 成功写出的包/数据块数 */
+  std::uint64_t sentBytes = 0;         /**< 成功写出的字节数 */
+  std::uint64_t sourceRecoveries = 0;  /**< 源恢复验证成功次数 */
+  std::uint64_t encoderRecoveries = 0; /**< 编码器恢复验证成功次数 */
+  std::uint64_t transportRecoveries = 0; /**< 传输恢复验证成功次数 */
+  std::size_t rawDepth = 0;            /**< 原始帧队列当前深度 */
+  std::size_t outputDepth = 0;         /**< 输出队列当前深度 */
+};
+
+/**
+ * @brief 流水线组件集合（依赖注入的载体，一次性所有权转移）
  */
 struct PipelineComponents {
   std::unique_ptr<IVideoSource> source;
@@ -65,108 +99,126 @@ struct PipelineComponents {
   std::unique_ptr<IVideoEncoder> encoder;
   std::unique_ptr<IPacketizer> packetizer;
   std::unique_ptr<ITransport> transport;
-  std::shared_ptr<IByteSink> sink;                       /**< 末级落地（无 transport 时） */
+  std::shared_ptr<IByteSink> sink;                       /**< 末级落地（非网络或 Null） */
   std::shared_ptr<IClock> clock;
-  std::vector<std::shared_ptr<FramePool>> pools;         /**< 需在停机时关闭以唤醒阻塞的 acquire */
+  std::vector<std::shared_ptr<FramePool>> pools;         /**< 停机时关闭以唤醒阻塞的 acquire */
 };
 
 /**
  * @brief 流水线运行配置
  */
 struct PipelineConfig {
-  size_t rawQueueDepth = 3;                              /**< 原始帧队列深度（背压深度） */
-  size_t encodedQueueDepth = 8;                          /**< 编码帧队列深度 */
+  std::size_t rawQueueDepth = 3;                         /**< 原始帧队列深度 */
+  std::size_t encodedQueueDepth = 8;                     /**< 输出队列深度 */
   OverflowPolicy rawPolicy = OverflowPolicy::DropOldest; /**< 实时优先：丢最旧原始帧 */
   OverflowPolicy encodedPolicy = OverflowPolicy::Block;  /**< 编码后不轻易丢弃 */
   Duration frameTimeout{2000};                           /**< 采集/取帧超时 */
-  bool debug = false;                                    /**< 调试日志（阶段进度） */
+  Duration drainBudget{2000};                            /**< 默认优雅排空预算 */
+  Duration recoveryVerifyTimeout{1000};                  /**< 恢复验证期截止时间 */
+  Duration transportTimeout{1000};                       /**< 单次网络发送/重连截止时间 */
+  bool debug = false;
 
-  // --- 错误恢复策略（Recoverable 级错误的重试预算与退避；见 core/error.h 的分级） ---
+  // --- 错误恢复策略（Recoverable 错误的重试预算与退避） ---
   RetryPolicy sourceRetry{5, std::chrono::milliseconds(200), std::chrono::milliseconds(3000), 2.0};
-  /**< 采集设备恢复：重开设备（USB 拔插等），预算耗尽 → Faulted */
   RetryPolicy encoderRetry{3, std::chrono::milliseconds(50), std::chrono::milliseconds(1000), 2.0};
-  /**< 编码器恢复：重建编码上下文，预算耗尽 → Faulted */
   RetryPolicy transportRetry{-1, std::chrono::milliseconds(200), std::chrono::milliseconds(5000), 2.0};
-  /**< 网络重连：默认无限重试（网络中断不应终止实时流水线），重连期间丢包 */
 
   PipelineEventCallback onEvent; /**< 错误/恢复事件回调（工作线程调用，可为空） */
 };
 
 /**
- * @brief 视频处理流水线
+ * @brief 视频处理流水线（单次运行：停止后重新创建）
  */
 class Pipeline {
  public:
   Pipeline(PipelineComponents components, PipelineConfig config);
-  ~Pipeline();
+  ~Pipeline() noexcept;
 
   Pipeline(const Pipeline&) = delete;
   Pipeline& operator=(const Pipeline&) = delete;
 
-  /**
-   * @brief 启动流水线（source.start + 拉起三个工作线程）
-   * @return 启动失败返回错误
-   */
+  /** @brief 启动源与三个工作线程；成功表示全部就绪，不表示已发送首帧 */
   Result<void> start();
 
-  /**
-   * @brief 请求停止（幂等，可从信号处理上下文外调用）
-   */
-  void requestStop();
+  /** @brief 请求立即中止（幂等，可从普通线程或事件回调调用；不等待、不 join） */
+  void requestStop() noexcept;
 
-  /**
-   * @brief 停止并等待所有线程退出，关闭 source
-   */
+  /** @brief 兼容入口：使用默认排空预算；失败写入 lastError */
   void stop();
 
-  /** @brief 当前生命周期状态 */
-  PipelineState state() const;
+  /**
+   * @brief 控制线程执行回收
+   *
+   * Drain 在预算内排空，预算耗尽转 Abort 并返回 Timeout；Abort 忽略预算。
+   * 重复调用返回已保存结果。
+   */
+  Result<void> stop(StopMode mode, Duration drainBudget);
 
-  /** @brief 是否已进入终止态（Stopped/Faulted） */
+  PipelineState state() const;
   bool finished() const;
+  PipelineStats stats() const;
+  std::optional<Error> lastError() const;
 
  private:
-  /**
-   * @brief 传输降级状态（仅输出线程访问）
-   *
-   * send 失败后进入降级：按退避节奏尝试 reconnect，期间到达的实时包被丢弃
-   * （不阻塞上游）。重连成功后请求关键帧，让解码端尽快恢复画面。
-   */
-  struct TransportRecovery {
-    explicit TransportRecovery(const RetryPolicy& policy) : backoff(policy) {}
-    Backoff backoff;
-    bool degraded = false;
-    Error lastError;
-    int64_t nextAttemptAtMs = 0;
+  friend class detail::PipelineTestAccess;
+
+  using ThreadBody = std::function<void(const StopToken&)>;
+  using ThreadLauncher = std::function<StoppableThread(ThreadBody)>;
+
+  struct CompletionState {
+    mutable std::mutex mutex;
+    std::condition_variable cv;
+    bool done[3] = {false, false, false};
+
+    void mark(int index);
+    bool allDone() const;
+    bool waitAllUntil(Deadline deadline);
   };
 
   void captureLoop(const StopToken& st);
-  void processLoop(const StopToken& st);
-  void outputLoop(const StopToken& st);
 
-  /** @brief Recoverable 错误的通用恢复循环：退避等待 → 调用 recoverFn，直至成功/预算耗尽/停机 */
-  bool recoverStage(const StopToken& st, PipelineStage stage, const Error& cause, const RetryPolicy& policy,
-                    const std::function<Result<void>()>& recoverFn);
-
-  /** @brief 发送一个包（含降级/重连处理）；返回 false 表示流水线已 Faulted，输出线程应退出 */
-  bool sendPacket(const Packet& packet, TransportRecovery& recovery);
-
-  void fault(PipelineStage stage, const Error& err);
-  void emitEvent(PipelineEventType type, PipelineStage stage, const Error& err, int attempt = 0);
+  void fault(PipelineStage stage, const Error& err) noexcept;
+  void emitEvent(PipelineEventType type, PipelineStage stage, const Error& err, int attempt = 0) noexcept;
   int64_t nowMillis() const;
-  bool emitEncoded(const EncodedFrame& encoded, TransportRecovery& recovery);  // 供 outputLoop 使用
+  int64_t steadyMillis() const;
+
+  void cancelAll() noexcept;
+  void stopCapture() noexcept;
+  void finishReclaim();
 
   PipelineComponents comps_;
   PipelineConfig config_;
 
   BoundedQueue<FramePtr> rawQueue_;
-  BoundedQueue<EncodedFrame> encodedQueue_;
+  BoundedQueue<OutputItem> outputQueue_;
 
   StoppableThread captureThread_;
   StoppableThread processThread_;
   StoppableThread outputThread_;
 
   StateMachine<PipelineState> fsm_;
+
+  std::shared_ptr<detail::StartupGate> gate_;
+  ThreadLauncher threadLauncher_;            /**< 默认为空（StoppableThread）；测试可注入失败 */
+  std::atomic<bool> abortRequested_{false};  /**< requestStop/Abort 请求 */
+  std::atomic<bool> faulted_{false};         /**< 是否已进入 Faulted */
+  bool sourceStarted_ = false;               /**< 源已成功启动（只停止一次） */
+  bool threadsStarted_ = false;              /**< 三个工作线程均已创建（用于完成标志等待） */
+  bool stopCompleted_ = false;               /**< 已执行过回收（重复 stop 幂等） */
+  std::optional<Error> stopFailure_;         /**< 本次停止的结果（Timeout/根因） */
+  CompletionState completion_;
+
+  mutable std::mutex errorMutex_;
+  std::optional<Error> firstError_;
+
+  // 内部职责对象：处理侧（转换/叠加/编码/恢复/排空）与输出侧（分包/写出/重连/finish）
+  std::unique_ptr<detail::FrameProcessor> processor_;
+  std::unique_ptr<detail::StreamOutput> output_;
+
+  // 统计计数（原子，供 stats() 并发读取）
+  std::atomic<std::uint64_t> captured_{0};
+  std::atomic<std::uint64_t> droppedRaw_{0};
+  std::atomic<std::uint64_t> sourceRecoveries_{0};
 };
 
 }  // namespace camera_toolkit

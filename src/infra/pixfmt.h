@@ -30,6 +30,17 @@ inline uint32_t toV4L2Format(PixelFormat format) {
   }
 }
 
+/** @brief V4L2 fourcc → camera_toolkit；不支持返回 PixelFormat::Unknown */
+inline PixelFormat fromV4L2Format(uint32_t fourcc) {
+  switch (fourcc) {
+    case V4L2_PIX_FMT_YUYV: return PixelFormat::YUYV;
+    case V4L2_PIX_FMT_YUV420: return PixelFormat::YUV420;
+    case V4L2_PIX_FMT_RGB565: return PixelFormat::RGB565;
+    case V4L2_PIX_FMT_RGB24: return PixelFormat::RGB24;
+    default: return PixelFormat::Unknown;
+  }
+}
+
 /** @brief camera_toolkit → FFmpeg AVPixelFormat；不支持返回 AV_PIX_FMT_NONE */
 inline AVPixelFormat toAVPixelFormat(PixelFormat format) {
   switch (format) {

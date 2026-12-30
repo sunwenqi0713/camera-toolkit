@@ -9,7 +9,9 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <functional>
 #include <optional>
 #include <thread>
 
@@ -77,6 +79,32 @@ inline bool interruptibleSleep(const StopToken& st, Duration total) {
     remaining -= step;
   }
   return !st.stop_requested();
+}
+
+/** @brief 可中断睡眠（同时响应线程停止令牌与流水线中止标志） */
+inline bool interruptibleSleep(const StopToken& st, Duration total, const std::atomic<bool>& abortFlag) {
+  constexpr Duration slice{10};
+  auto remaining = total;
+  while (remaining.count() > 0) {
+    if (st.stop_requested() || abortFlag.load(std::memory_order_acquire)) return false;
+    auto step = std::min(remaining, slice);
+    std::this_thread::sleep_for(step);
+    remaining -= step;
+  }
+  return !st.stop_requested() && !abortFlag.load(std::memory_order_acquire);
+}
+
+/** @brief 可中断等待：在截止时间内等待谓词为真；被停止/中止打断返回 false */
+inline bool waitUntilInterruptible(const StopToken& st, const std::atomic<bool>& abortFlag, Deadline deadline,
+                                   Duration pollStep, const std::function<bool()>& pred) {
+  while (true) {
+    if (pred()) return true;
+    if (st.stop_requested() || abortFlag.load(std::memory_order_acquire)) return false;
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) return pred();
+    auto next = std::min(deadline, now + pollStep);
+    std::this_thread::sleep_until(next);
+  }
 }
 
 }  // namespace camera_toolkit

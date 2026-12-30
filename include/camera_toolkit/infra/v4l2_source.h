@@ -2,10 +2,10 @@
  * @file v4l2_source.h
  * @brief V4L2 视频采集源：IVideoSource + ICameraControl 的基础设施层实现
  *
- * 由旧的 capture.cpp（裸 Buffer + 抛异常）迁移而来，改为：
  * - 工厂 create() 构造期返回 Result（不再抛异常出接口）；
- * - nextFrame() 产出拥有型 FramePtr（来自 FramePool），修复了旧代码
- *   "跨调用持有内核缓冲区"导致的重入队竞态；
+ * - nextFrame() 产出拥有型 FramePtr（来自 FramePool），按协商出的实际格式与
+ *   行跨距填充平面布局，DQBUF 后在所有退出路径归还内核缓冲区；
+ * - reset(Deadline) 在截止时间内重开设备，cancel() 可唤醒等待；
  * - 图像控制（亮度/对比度/饱和度）按 ICameraControl 与采集职责分离。
  */
 #pragma once
@@ -41,13 +41,15 @@ class V4l2Source : public IVideoSource, public ICameraControl {
   FrameFormat format() const override;
 
   /**
-   * @brief 故障恢复：关闭并重新打开/初始化设备，随后恢复采集流
+   * @brief 故障恢复：在截止时间内关闭并重新打开/初始化设备，随后恢复采集流
    *
-   * 覆盖 USB 拔插等场景（旧 fd 已失效，STREAMOFF/STREAMON 无法恢复）。
-   * 成功返回后可直接继续 nextFrame；失败（如设备尚未回插）返回错误，
-   * 由编排层按退避策略继续重试。
+   * 成功返回仅表示设备已重新就绪（进入验证期），首个合法新帧才代表恢复交付。
+   * 超时返回 Timeout，被 cancel() 打断返回 Cancelled。
    */
-  Result<void> reset() override;
+  Result<void> reset(Deadline deadline) override;
+
+  /** @brief 唤醒阻塞中的 nextFrame/reset（幂等、线程安全，不关闭设备） */
+  void cancel() noexcept override;
 
   std::optional<ControlRange> range(CameraControlId id) const override;
   Result<int> get(CameraControlId id) const override;

@@ -1,9 +1,11 @@
 /**
  * @file socket_transport.h
- * @brief 基础设施层：基于 POSIX 套接字的 ITransport 实现
+ * @brief 基础设施层：基于 POSIX 非阻塞套接字的 ITransport 实现
  *
- * 将旧 Network 的套接字逻辑迁移至分层架构：面向 domain 层的 ITransport 接口，
- * 采用工厂 + PIMPL，构造期失败通过 Result 返回而非抛异常。
+ * 支持：
+ *  - 带截止时间的连接/重连与发送（短写自动续写）；
+ *  - cancel() 唤醒阻塞中的 connect/send（不关闭 fd，可从任意线程调用）；
+ *  - state() 可跨线程读取。
  */
 #pragma once
 
@@ -17,7 +19,7 @@ namespace camera_toolkit {
  * @brief POSIX 套接字传输（TCP/UDP），实现 ITransport
  *
  * 生命周期由工厂 create() 管理：套接字创建/地址解析/连接任一失败均返回 Error，
- * 不抛异常。发送采用原子语义，短写视为失败。
+ * 不抛异常。发送带截止时间，超时/取消/对端关闭返回对应错误并更新连接状态。
  */
 class SocketTransport : public ITransport {
  public:
@@ -30,22 +32,15 @@ class SocketTransport : public ITransport {
 
   ~SocketTransport() override;
 
-  /**
-   * @brief 发送一个 RTP 包（原子语义，短写视为错误）
-   * @param packet 待发送的包
-   * @return 成功返回已发送字节数；失败返回 SendFailed
-   */
-  Result<size_t> send(const Packet& packet) override;
+  Result<void> send(const Packet& packet, Deadline end) override;
+
+  Result<void> reconnect(Deadline end) override;
+
+  /** @brief 唤醒阻塞中的 connect/send（幂等，不关闭 fd、不抛异常） */
+  void cancel() noexcept override;
 
   /** @brief 当前连接状态（可跨线程读取） */
   ConnectionState state() const override;
-
-  /**
-   * @brief 断线重连：关闭旧套接字并以原参数重建连接
-   * @return 成功回到 Connected；失败返回 ConnectionFailed（可按退避策略重试）
-   * @note 与 send() 一样仅应从输出线程调用；state() 的读取是线程安全的
-   */
-  Result<void> reconnect() override;
 
  private:
   class Impl;

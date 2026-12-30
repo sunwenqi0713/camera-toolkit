@@ -4,6 +4,7 @@
  */
 #include "camera_toolkit/infra/bitmap_overlay.h"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <ctime>
@@ -439,82 +440,79 @@ void initializeChars() {
 }
 
 /**
- * @brief 绘制指定长度的文本
- * @param image 图像数据指针
+ * @brief 绘制画布：按 stride 逐行寻址，所有写入严格限制在有效像素区域内
+ */
+struct Canvas {
+  unsigned char* data = nullptr;
+  std::size_t stride = 0;
+  int width = 0;
+  int height = 0;
+};
+
+/**
+ * @brief 绘制指定长度的文本（自动裁剪到画布，不触碰行尾填充）
+ * @param canvas 目标画布（Y 平面）
  * @param startX 起始X坐标
  * @param startY 起始Y坐标
- * @param width 图像宽度
  * @param text 文本内容
  * @param len 文本长度
  * @param factor 放大因子(0=小, 1=大)
- * @return 成功返回0
  */
-int drawTextN(unsigned char* image, unsigned int startX, unsigned int startY, unsigned int width, const char* text,
-              int len, unsigned int factor) {
-  if (startX > width / 2) {
-    startX -= len * (6 * (factor + 1));
+void drawTextN(const Canvas& canvas, int startX, int startY, const char* text, int len, unsigned int factor) {
+  if (canvas.data == nullptr || canvas.width <= 0 || canvas.height <= 0 || text == nullptr || len <= 0) return;
+  const int glyphW = 7 * static_cast<int>(factor + 1);
+  const int glyphH = 8 * static_cast<int>(factor + 1);
+
+  if (startX > canvas.width / 2) {
+    startX -= len * glyphW;
+  }
+  if (startX < 0 || startX >= canvas.width) return;
+  if (startX + len * glyphW >= canvas.width) {
+    len = (canvas.width - startX - 1) / glyphW;
+    if (len <= 0) return;
   }
 
-  if (startX + len * 6 * (factor + 1) >= width) {
-    len = (width - startX - 1) / (6 * (factor + 1));
-  }
-
-  int lineOffset = width - 7 * (factor + 1);
-  int nextCharOffs = width * 8 * (factor + 1) - 6 * (factor + 1);
-
-  unsigned char* imagePtr = image + startX + startY * width;
   const auto& charArrPtr = factor ? bigCharArrPtr : smallCharArrPtr;
-
   for (int pos = 0; pos < len; pos++) {
     int posCheck = static_cast<int>(static_cast<unsigned char>(text[pos]));
     if (posCheck >= ASCII_MAX) posCheck = ' ';
-
-    const unsigned char* charPtr = charArrPtr[posCheck];
-
-    for (unsigned int y = 8 * (factor + 1); y > 0; y--) {
-      for (unsigned int x = 7 * (factor + 1); x > 0; x--) {
-        if (posCheck >= 0) {
-          switch (*charPtr) {
-            case 1:
-              *imagePtr = 0;
-              break;
-            case 2:
-              *imagePtr = 255;
-              break;
-            default:
-              break;
-          }
+    const unsigned char* glyph = charArrPtr[posCheck];
+    const int baseX = startX + pos * glyphW;
+    for (int gy = 0; gy < glyphH; ++gy) {
+      const int y = startY + gy;
+      if (y < 0 || y >= canvas.height) continue;
+      const unsigned char* glyphRow = glyph + gy * glyphW;
+      unsigned char* dstRow = canvas.data + static_cast<std::size_t>(y) * canvas.stride;
+      for (int gx = 0; gx < glyphW; ++gx) {
+        const int x = baseX + gx;
+        if (x < 0 || x >= canvas.width) continue;
+        const unsigned char pixel = glyphRow[gx];
+        if (pixel == 1) {
+          dstRow[x] = 0;
+        } else if (pixel == 2) {
+          dstRow[x] = 255;
         }
-        imagePtr++;
-        charPtr++;
       }
-      imagePtr += lineOffset;
     }
-    imagePtr -= nextCharOffs;
   }
-
-  return 0;
 }
 
 /**
  * @brief 绘制完整文本(支持换行)
- * @param image 图像数据指针
+ * @param canvas 目标画布（Y 平面）
  * @param startX 起始X坐标
  * @param startY 起始Y坐标
- * @param width 图像宽度
  * @param text 文本内容(使用\\n作为换行符)
  * @param factor 放大因子(0=小, 1=大)
- * @return 成功返回0
  */
-int drawTextFull(unsigned char* image, unsigned int startX, unsigned int startY, unsigned int width, const char* text,
-                 unsigned int factor) {
+void drawTextFull(const Canvas& canvas, int startX, int startY, const char* text, unsigned int factor) {
+  if (text == nullptr) return;
   constexpr const char* NEWLINE = "\\n";
   int numNl = 0;
   const char* end = text;
-  const int lineSpace = (factor + 1) * 9;
+  const int lineSpace = static_cast<int>(factor + 1) * 9;
 
-  // 计算换行数
-  while ((end = strstr(end, NEWLINE))) {
+  while ((end = strstr(end, NEWLINE)) != nullptr) {
     numNl++;
     end += 2;
   }
@@ -523,17 +521,13 @@ int drawTextFull(unsigned char* image, unsigned int startX, unsigned int startY,
 
   const char* begin = text;
   end = text;
-
-  while ((end = strstr(end, NEWLINE))) {
-    int len = end - begin;
-    drawTextN(image, startX, startY, width, begin, len, factor);
+  while ((end = strstr(end, NEWLINE)) != nullptr) {
+    drawTextN(canvas, startX, startY, begin, static_cast<int>(end - begin), factor);
     end += 2;
     begin = end;
     startY += lineSpace;
   }
-
-  drawTextN(image, startX, startY, width, begin, strlen(begin), factor);
-  return 0;
+  drawTextN(canvas, startX, startY, begin, static_cast<int>(strlen(begin)), factor);
 }
 
 }  // anonymous namespace
@@ -565,19 +559,42 @@ class BitmapOverlay::Impl {
    * @return 成功返回 ok()；空帧返回 InvalidArgument
    */
   Result<void> apply(FrameBuffer& frame) {
-    if (frame.data() == nullptr || frame.size() == 0) {
+    if (frame.data() == nullptr || frame.size() == 0 || frame.planeCount() == 0) {
       return makeError(ErrorCode::InvalidArgument, "empty frame");
+    }
+    const FrameFormat& fmt = frame.format();
+    if (fmt.pixelFormat != PixelFormat::YUV420 || !isValidFormat(fmt)) {
+      return makeError(ErrorCode::InvalidArgument, "overlay requires a valid YUV420 frame");
+    }
+    const PlaneLayout& y = frame.planeLayout(0);
+    const std::size_t rows = planeRows(fmt.pixelFormat, fmt.height, 0);
+    const std::size_t rowBytes = planeRowBytes(fmt.pixelFormat, fmt.width, 0);
+    if (y.stride < rowBytes || rows == 0 || y.bytes < (rows - 1) * y.stride + rowBytes) {
+      return makeError(ErrorCode::InvalidArgument, "invalid Y plane layout");
+    }
+    if (y.offset > frame.capacity() || y.bytes > frame.capacity() - y.offset) {
+      return makeError(ErrorCode::InvalidArgument, "Y plane exceeds frame capacity");
     }
 
     // 显示串直接取墙钟；clock_ 注入为未来确定性测试预留
     time_t captureTime = std::time(nullptr);
     char timestamp[64];
-    struct tm tmBuf;
-    // 使用 localtime_r（线程安全）替代非重入的 localtime
+    struct tm tmBuf{};
+#if defined(_WIN32)
+    localtime_s(&tmBuf, &captureTime);
+#else
     localtime_r(&captureTime, &tmBuf);
-    strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S (%Z)", &tmBuf);
+#endif
+    if (strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S (%Z)", &tmBuf) == 0) {
+      (void)strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S", &tmBuf);
+    }
 
-    drawTextFull(frame.data(), params_.startX, params_.startY, params_.videoWidth, timestamp, params_.factor);
+    Canvas canvas;
+    canvas.data = frame.data() + y.offset;
+    canvas.stride = y.stride;
+    canvas.width = fmt.width;
+    canvas.height = std::min(fmt.height, static_cast<int>(rows));
+    drawTextFull(canvas, params_.startX, params_.startY, timestamp, params_.factor);
     return ok();
   }
 
