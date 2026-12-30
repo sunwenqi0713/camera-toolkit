@@ -51,6 +51,13 @@ class FakeSource : public IVideoSource {
 
   Result<void> start() override {
     starts_.fetch_add(1);
+    if (blockInStart_) {
+      blockedInStart_.store(true);
+      std::unique_lock<std::mutex> lk(blockMutex_);
+      blockCv_.wait(lk, [&] { return cancelled_.load(); });
+      blockedInStart_.store(false);
+      return ok();  // 取消后仍“完成”启动，交由启动门/回滚判定取消
+    }
     if (failStarts_.fetch_sub(1) > 0) {
       return makeError(ErrorCode::DeviceNotFound, "injected start failure");
     }
@@ -113,11 +120,20 @@ class FakeSource : public IVideoSource {
 
   Result<void> reset(Deadline /*deadline*/) override {
     resets_.fetch_add(1);
+    if (blockInReset_) {
+      blockedInReset_.store(true);
+      std::unique_lock<std::mutex> lk(blockMutex_);
+      blockCv_.wait(lk, [&] { return cancelled_.load(); });
+      blockedInReset_.store(false);
+      return makeError(ErrorCode::DeviceNotFound, "reset aborted by cancel");
+    }
     if (failResets_.fetch_sub(1) > 0) {
       return makeError(ErrorCode::DeviceNotFound, "injected reset failure");
     }
     injectedErrors_.store(0);
     cancelled_.store(false);
+    const int refill = framesAfterReset_.exchange(0);
+    if (refill > 0) remaining_.store(refill);
     return ok();
   }
 
@@ -131,6 +147,8 @@ class FakeSource : public IVideoSource {
   int produced() const { return produced_.load(); }
   int frameCalls() const { return frameCalls_.load(); }
   bool isBlockedInNextFrame() const { return blockedInNextFrame_.load(); }
+  bool isBlockedInReset() const { return blockedInReset_.load(); }
+  bool isBlockedInStart() const { return blockedInStart_.load(); }
   int inFlightFrames() const { return static_cast<int>(pool_->count() - pool_->available()); }
   int resets() const { return resets_.load(); }
   int starts() const { return starts_.load(); }
@@ -148,8 +166,17 @@ class FakeSource : public IVideoSource {
   void failPersistently(ErrorCode code = ErrorCode::DeviceError) { persistentError_ = code; }
   void clearPersistentError() { persistentError_.reset(); }
 
+  /** @brief 恢复阶段（下一次 reset 成功后）重新产出指定数量帧，用于验证失帧升级后的恢复交付 */
+  void produceFramesAfterReset(int n) { framesAfterReset_.store(n); }
+
   /** @brief 让 nextFrame 阻塞直到 cancel()（A7/A9 取消测试） */
   void blockInNextFrame(bool block) { blockInNextFrame_ = block; }
+
+  /** @brief 让 reset 阻塞直到 cancel()，随后返回失败（取消边角测试） */
+  void blockInReset(bool block) { blockInReset_ = block; }
+
+  /** @brief 让 start 阻塞直到 cancel()（并发 stop/start 生命周期测试） */
+  void blockInStart(bool block) { blockInStart_ = block; }
 
  private:
   FrameFormat format_;
@@ -163,12 +190,17 @@ class FakeSource : public IVideoSource {
   std::atomic<int> failStarts_{0};
   std::atomic<int> frameCalls_{0};
   std::atomic<bool> blockedInNextFrame_{false};
+  std::atomic<bool> blockedInReset_{false};
+  std::atomic<bool> blockedInStart_{false};
   std::atomic<int> injectedErrors_{0};
   std::atomic<int> failResets_{0};
+  std::atomic<int> framesAfterReset_{0};
   ErrorCode injectedCode_ = ErrorCode::DeviceError;
   std::optional<ErrorCode> persistentError_;
   std::atomic<bool> cancelled_{false};
   bool blockInNextFrame_ = false;
+  bool blockInReset_ = false;
+  bool blockInStart_ = false;
   std::mutex blockMutex_;
   std::condition_variable blockCv_;
   int64_t pts_ = 0;

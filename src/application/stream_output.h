@@ -62,8 +62,9 @@ class StreamOutput {
    *
    * 返回错误表示输出循环应停止：取消、致命故障或预算耗尽（已通过 fault 上报）。
    * 项被丢弃（降级过滤、退避期、重连清理）仍返回成功。
+   * @param[out] delivered 可选：本次调用是否真正写出/发送了该项（用于延迟统计）
    */
-  Result<void> write(const OutputItem& item, Deadline end);
+  Result<void> write(const OutputItem& item, Deadline end, bool* delivered = nullptr);
 
   /**
    * @brief 输出收尾：flush/close sink；Drain 期间处于传输降级时报告未完成输出

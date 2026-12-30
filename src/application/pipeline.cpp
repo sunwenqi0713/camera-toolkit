@@ -44,6 +44,12 @@ bool pipelineGuard(PipelineState from, PipelineState to) {
   }
 }
 
+std::int64_t steadyMicros() {
+  return std::chrono::duration_cast<std::chrono::microseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
 const char* stageName(PipelineStage stage) {
   switch (stage) {
     case PipelineStage::Source: return "source";
@@ -122,6 +128,10 @@ bool Pipeline::finished() const {
   return s == PipelineState::Stopped || s == PipelineState::Faulted;
 }
 
+bool Pipeline::cleanupCompleted() const {
+  return stopCompleted_.load(std::memory_order_acquire);
+}
+
 PipelineStats Pipeline::stats() const {
   PipelineStats s;
   const detail::FrameProcessorStats fp =
@@ -129,6 +139,7 @@ PipelineStats Pipeline::stats() const {
   const detail::StreamOutputStats so =
       output_ ? output_->stats() : detail::StreamOutputStats{};
   s.captured = captured_.load(std::memory_order_relaxed);
+  s.captureTimeouts = captureTimeouts_.load(std::memory_order_relaxed);
   s.droppedRaw = droppedRaw_.load(std::memory_order_relaxed);
   s.droppedConvert = fp.droppedConvert;
   s.overlayFailures = fp.overlayFailures;
@@ -141,6 +152,14 @@ PipelineStats Pipeline::stats() const {
   s.transportRecoveries = so.transportRecoveries;
   s.rawDepth = rawQueue_.size();
   s.outputDepth = outputQueue_.size();
+  s.rawQueueHighWater = rawQueue_.peakSize();
+  s.outputQueueHighWater = outputQueue_.peakSize();
+  std::uint64_t poolPeak = 0;
+  for (const auto& pool : comps_.pools) {
+    if (pool) poolPeak += pool->peakInUse();
+  }
+  s.framePoolHighWater = poolPeak;
+  s.latency = latency_.summary();
   return s;
 }
 
@@ -150,16 +169,32 @@ std::optional<Error> Pipeline::lastError() const {
 }
 
 Result<void> Pipeline::start() {
-  std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
-  if (!comps_.source) {
-    return makeError(ErrorCode::InvalidState, "pipeline has no video source");
+  {
+    std::lock_guard<std::mutex> lk(lifecycleMutex_);
+    if (!comps_.source) {
+      return makeError(ErrorCode::InvalidState, "pipeline has no video source");
+    }
+    if (fsm_.state() != PipelineState::Configured || startInProgress_ || stopInProgress_) {
+      return makeError(ErrorCode::InvalidState, "pipeline cannot start from current state");
+    }
+    if (!fsm_.transition(PipelineState::Starting)) {
+      return makeError(ErrorCode::InvalidState, "pipeline cannot enter Starting");
+    }
+    startInProgress_ = true;
   }
-  if (fsm_.state() != PipelineState::Configured) {
-    return makeError(ErrorCode::InvalidState, "pipeline cannot start from current state");
-  }
-  if (!fsm_.transition(PipelineState::Starting)) {
-    return makeError(ErrorCode::InvalidState, "pipeline cannot enter Starting");
-  }
+
+  // 阻塞阶段（设备启动、线程创建与回滚 join）不持有 lifecycleMutex_：
+  // 并发的 stop() 通过 lifecycleCv_ 请求取消并等待本标志清除后再回收。
+  struct StartScope {
+    Pipeline* self;
+    ~StartScope() {
+      {
+        std::lock_guard<std::mutex> lk(self->lifecycleMutex_);
+        self->startInProgress_ = false;
+      }
+      self->lifecycleCv_.notify_all();
+    }
+  } startScope{this};
 
   auto finishCancelledStart = [this]() -> Result<void> {
     fsm_.transition(PipelineState::Stopping);
@@ -305,112 +340,139 @@ void Pipeline::stopCapture() noexcept {
 void Pipeline::stop() { (void)stop(StopMode::Drain, config_.drainBudget); }
 
 Result<void> Pipeline::stop(StopMode mode, Duration drainBudget) {
-  std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
-  if (stopCompleted_) {
+  std::unique_lock<std::mutex> lk(lifecycleMutex_);
+  for (;;) {
+    if (stopInProgress_) {
+      lifecycleCv_.wait(lk, [&] { return !stopInProgress_; });
+      continue;
+    }
+    if (startInProgress_) {
+      // 启动阶段被停止：先请求取消（不持锁），再等待启动流程自行收敛
+      lk.unlock();
+      abortRequested_.store(true, std::memory_order_release);
+      cancelAll();
+      lk.lock();
+      lifecycleCv_.wait(lk, [&] { return !startInProgress_; });
+      continue;
+    }
+    break;
+  }
+  if (stopCompleted_.load(std::memory_order_acquire)) {
     return stopFailure_ ? Result<void>(*stopFailure_) : ok();
   }
 
-  PipelineState current = fsm_.state();
+  const PipelineState current = fsm_.state();
   if (current == PipelineState::Configured) {
     fsm_.transition(PipelineState::Stopping);
     fsm_.transition(PipelineState::Stopped);
-    stopCompleted_ = true;
+    stopCompleted_.store(true, std::memory_order_release);
     return ok();
   }
   if (current == PipelineState::Stopped) {
-    stopCompleted_ = true;
+    stopCompleted_.store(true, std::memory_order_release);
     return ok();
   }
 
-  const bool faulted = (current == PipelineState::Faulted) || faulted_.load();
-  const bool threadsAlive = threadsStarted_;
-  std::optional<Error> timeoutErr;
+  // 进入阻塞回收阶段：释放 lifecycleMutex_，并发 stop 在 lifecycleCv_ 上等待结果
+  stopInProgress_ = true;
+  lk.unlock();
 
-  if (current == PipelineState::Starting) {
-    // 启动进行中被停止：直接取消（线程可能仍在启动门等待）
-    fsm_.transition(PipelineState::Stopping);
-    abortRequested_.store(true, std::memory_order_release);
-    cancelAll();
-    if (threadsAlive) {
-      completion_.waitAllUntil(std::chrono::steady_clock::now() + std::chrono::seconds(10));
-    }
-  } else if (faulted) {
-    // 故障回收：确保中止，等待已创建线程完成
-    abortRequested_.store(true, std::memory_order_release);
-    cancelAll();
-    if (threadsAlive) {
-      completion_.waitAllUntil(std::chrono::steady_clock::now() + std::chrono::seconds(10));
-    }
-  } else if (mode == StopMode::Abort || abortRequested_.load(std::memory_order_acquire)) {
-    if (current == PipelineState::Running || current == PipelineState::Starting) {
+  Result<void> finalResult = ok();
+  {
+    const bool faulted = (current == PipelineState::Faulted) || faulted_.load();
+    const bool threadsAlive = threadsStarted_;
+    std::optional<Error> timeoutErr;
+
+    if (current == PipelineState::Starting) {
+      // 启动进行中被停止（防御路径）：直接取消（线程可能仍在启动门等待）
       fsm_.transition(PipelineState::Stopping);
-    }
-    cancelAll();
-    if (threadsAlive) {
-      // Abort 忽略排空预算，但必须有界等待取消传播；超时后仍 join 等待底层调用返回
-      completion_.waitAllUntil(std::chrono::steady_clock::now() + std::chrono::seconds(10));
-    }
-  } else {
-    // Drain：停止采集但保持处理/输出运行以排空已入队数据与控制尾帧
-    if (current == PipelineState::Running) {
-      fsm_.transition(PipelineState::Draining);
-    }
-    const auto deadline = std::chrono::steady_clock::now() + drainBudget;
-    drainRequested_.store(true, std::memory_order_release);
-    stopCapture();
-    bool allDone = true;
-    if (threadsAlive) {
-      allDone = completion_.waitAllUntil(deadline);
-    }
-    if (!allDone) {
-      timeoutErr = makeError(ErrorCode::Timeout, "drain budget exhausted, upgraded to abort");
       abortRequested_.store(true, std::memory_order_release);
-      if (fsm_.state() == PipelineState::Draining) {
+      cancelAll();
+      if (threadsAlive) {
+        completion_.waitAllUntil(std::chrono::steady_clock::now() + std::chrono::seconds(10));
+      }
+    } else if (faulted) {
+      // 故障回收：确保中止，等待已创建线程完成
+      abortRequested_.store(true, std::memory_order_release);
+      cancelAll();
+      if (threadsAlive) {
+        completion_.waitAllUntil(std::chrono::steady_clock::now() + std::chrono::seconds(10));
+      }
+    } else if (mode == StopMode::Abort || abortRequested_.load(std::memory_order_acquire)) {
+      if (current == PipelineState::Running || current == PipelineState::Starting) {
         fsm_.transition(PipelineState::Stopping);
       }
       cancelAll();
-      completion_.waitAllUntil(std::chrono::steady_clock::now() + std::chrono::seconds(10));
+      if (threadsAlive) {
+        // Abort 忽略排空预算，但必须有界等待取消传播；超时后仍 join 等待底层调用返回
+        completion_.waitAllUntil(std::chrono::steady_clock::now() + std::chrono::seconds(10));
+      }
+    } else {
+      // Drain：停止采集但保持处理/输出运行以排空已入队数据与控制尾帧
+      if (current == PipelineState::Running) {
+        fsm_.transition(PipelineState::Draining);
+      }
+      const auto deadline = std::chrono::steady_clock::now() + drainBudget;
+      drainRequested_.store(true, std::memory_order_release);
+      stopCapture();
+      bool allDone = true;
+      if (threadsAlive) {
+        allDone = completion_.waitAllUntil(deadline);
+      }
+      if (!allDone) {
+        timeoutErr = makeError(ErrorCode::Timeout, "drain budget exhausted, upgraded to abort");
+        abortRequested_.store(true, std::memory_order_release);
+        if (fsm_.state() == PipelineState::Draining) {
+          fsm_.transition(PipelineState::Stopping);
+        }
+        cancelAll();
+        completion_.waitAllUntil(std::chrono::steady_clock::now() + std::chrono::seconds(10));
+      }
+    }
+
+    // 线程完成标志已置位（或已中止），join 回收句柄
+    captureThread_.join();
+    processThread_.join();
+    outputThread_.join();
+    threadsStarted_ = false;
+
+    // 成功启动过的源只停止一次
+    if (sourceStarted_ && comps_.source) {
+      comps_.source->stop();
+      sourceStarted_ = false;
+    }
+    for (auto& pool : comps_.pools) {
+      if (pool) pool->close();
+    }
+
+    if (fsm_.state() != PipelineState::Faulted) {
+      if (fsm_.state() == PipelineState::Draining) fsm_.transition(PipelineState::Stopping);
+      fsm_.transition(PipelineState::Stopped);
+    }
+
+    if (timeoutErr) {
+      {
+        std::lock_guard<std::mutex> lkErr(errorMutex_);
+        if (!firstError_) firstError_ = *timeoutErr;
+      }
+      stopFailure_ = timeoutErr;
+      finalResult = *timeoutErr;
+    } else if (fsm_.state() == PipelineState::Faulted) {
+      auto root = lastError();
+      if (root) {
+        stopFailure_ = root;
+        finalResult = *root;
+      }
     }
   }
 
-  // 线程完成标志已置位（或已中止），join 回收句柄
-  captureThread_.join();
-  processThread_.join();
-  outputThread_.join();
-  threadsStarted_ = false;
-
-  // 成功启动过的源只停止一次
-  if (sourceStarted_ && comps_.source) {
-    comps_.source->stop();
-    sourceStarted_ = false;
+  {
+    std::lock_guard<std::mutex> guard(lifecycleMutex_);
+    stopCompleted_.store(true, std::memory_order_release);
+    stopInProgress_ = false;
   }
-  for (auto& pool : comps_.pools) {
-    if (pool) pool->close();
-  }
-
-  if (fsm_.state() != PipelineState::Faulted) {
-    if (fsm_.state() == PipelineState::Draining) fsm_.transition(PipelineState::Stopping);
-    fsm_.transition(PipelineState::Stopped);
-  }
-
-  stopCompleted_ = true;
-
-  if (timeoutErr) {
-    {
-      std::lock_guard<std::mutex> lk(errorMutex_);
-      if (!firstError_) firstError_ = *timeoutErr;
-    }
-    stopFailure_ = timeoutErr;
-    return *timeoutErr;
-  }
-  if (fsm_.state() == PipelineState::Faulted) {
-    auto root = lastError();
-    if (root) {
-      stopFailure_ = root;
-      return *root;
-    }
-  }
-  return ok();
+  lifecycleCv_.notify_all();
+  return finalResult;
 }
 
 // ---------------------------------------------------------------------------
@@ -426,6 +488,35 @@ int64_t Pipeline::steadyMillis() const {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
              std::chrono::steady_clock::now().time_since_epoch())
       .count();
+}
+
+void Pipeline::recordCaptureTime(std::uint64_t seq) {
+  const std::int64_t now = steadyMicros();
+  std::lock_guard<std::mutex> lk(latencyMutex_);
+  if (captureSteadyMicros_.size() >= 4096) {
+    // 下游长期丢弃时清理过旧条目，保持映射有界（seq 单调递增）
+    for (auto it = captureSteadyMicros_.begin(); it != captureSteadyMicros_.end();) {
+      if (it->first < seq && seq - it->first > 1024) {
+        it = captureSteadyMicros_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  captureSteadyMicros_[seq] = now;
+}
+
+void Pipeline::recordDeliveryTime(std::uint64_t seq) {
+  const std::int64_t now = steadyMicros();
+  std::int64_t capturedAt = 0;
+  {
+    std::lock_guard<std::mutex> lk(latencyMutex_);
+    auto it = captureSteadyMicros_.find(seq);
+    if (it == captureSteadyMicros_.end()) return;
+    capturedAt = it->second;
+    captureSteadyMicros_.erase(it);
+  }
+  latency_.add(now > capturedAt ? static_cast<std::uint64_t>(now - capturedAt) : 0);
 }
 
 void Pipeline::emitEvent(PipelineEventType type, PipelineStage stage, const Error& err, int attempt) noexcept {
@@ -535,7 +626,17 @@ void Pipeline::outputLoop(const StopToken& st) {
     auto item = outputQueue_.pop(st);
     if (!item) break;
     const auto end = std::chrono::steady_clock::now() + config_.transportTimeout;
-    auto wr = output_->write(*item, end);
+    bool delivered = false;
+    auto wr = output_->write(*item, end, &delivered);
+    if (wr && delivered) {
+      std::uint64_t seq = 0;
+      if (const auto* frame = std::get_if<FramePtr>(&*item)) {
+        if (*frame) seq = (*frame)->captureSequence();
+      } else {
+        seq = std::get<AccessUnit>(*item).captureSequence;
+      }
+      recordDeliveryTime(seq);
+    }
     // 重连成功：清空队列中重连前积压的旧项，避免旧 IDR 误触发恢复
     if (output_->consumeQueueFlushRequest()) {
       while (auto old = outputQueue_.tryPop()) {
@@ -562,12 +663,15 @@ void Pipeline::captureLoop(const StopToken& st) {
   Backoff srcBackoff(config_.sourceRetry);
   bool srcFailing = false;
   Error srcLastErr;
+  auto lastFrameAt = std::chrono::steady_clock::now();  // 最近成功采集时刻（失帧阈值起点）
 
   auto pushFrame = [&](FramePtr frame) -> bool {
-    frame->setCaptureSequence(nextCaptureSeq++);
+    const std::uint64_t seq = nextCaptureSeq++;
+    frame->setCaptureSequence(seq);
     bool dropped = false;
     if (!rawQueue_.push(std::move(frame), st, &dropped)) return false;
     captured_.fetch_add(1, std::memory_order_relaxed);
+    recordCaptureTime(seq);
     if (dropped) {
       droppedRaw_.fetch_add(1, std::memory_order_relaxed);
       if (config_.debug) log::debug("raw queue: dropped oldest frame (backpressure)");
@@ -590,6 +694,7 @@ void Pipeline::captureLoop(const StopToken& st) {
               makeError(ErrorCode::UnsupportedFormat, "source format differs from negotiated format"));
         return;
       }
+      lastFrameAt = std::chrono::steady_clock::now();
       if (!pushFrame(std::move(frame))) return;
       continue;
     }
@@ -600,7 +705,18 @@ void Pipeline::captureLoop(const StopToken& st) {
 
     const ErrorSeverity sev = severityOf(err.code);
     if (sev == ErrorSeverity::Transient) {
-      continue;  // 无数据/池空：稍后重试
+      // 无数据/池空：记录计数与最近成功采集时刻；仅配置阈值且持续无帧时才升级为源故障
+      captureTimeouts_.fetch_add(1, std::memory_order_relaxed);
+      const auto now = std::chrono::steady_clock::now();
+      if (config_.sourceStallTimeout.count() > 0 && now - lastFrameAt >= config_.sourceStallTimeout) {
+        const auto stalledMs =
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - lastFrameAt).count();
+        err = makeError(ErrorCode::Timeout,
+                        "source stalled: no frame for " + std::to_string(stalledMs) +
+                            " ms (last error: " + err.message() + ")");
+      } else {
+        continue;  // 偶发超时继续等待
+      }
     }
     if (sev == ErrorSeverity::Fatal) {
       fault(PipelineStage::Source, err);
@@ -641,6 +757,11 @@ void Pipeline::captureLoop(const StopToken& st) {
       if (!rr) {
         srcLastErr = rr.error();
         log::warn("source reset failed: " + srcLastErr.message());
+        // reset 返回时可能恰好收到停止请求：主动取消不得误记为恢复预算耗尽
+        if (st.stop_requested() || abortRequested_.load(std::memory_order_acquire)) {
+          stopped = true;
+          break;
+        }
         continue;  // 同一预算继续下一次尝试
       }
 
@@ -677,15 +798,17 @@ void Pipeline::captureLoop(const StopToken& st) {
             fatal = true;
             break;
           }
+          if (!pushFrame(std::move(f))) {
+            stopped = true;
+            break;
+          }
+          lastFrameAt = std::chrono::steady_clock::now();
           sourceRecoveries_.fetch_add(1, std::memory_order_relaxed);
           emitEvent(PipelineEventType::Recovered, PipelineStage::Source, srcLastErr, srcBackoff.attempt());
           log::info("source recovered after " + std::to_string(srcBackoff.attempt()) + " attempt(s)");
           srcBackoff.reset();
           srcFailing = false;
           recovered = true;
-          if (!pushFrame(std::move(f))) {
-            stopped = true;
-          }
         } else {
           Error e = fr.error();
           if (severityOf(e.code) == ErrorSeverity::Fatal) {
@@ -703,6 +826,7 @@ void Pipeline::captureLoop(const StopToken& st) {
             break;
           }
           // Transient（Timeout/OutOfBuffers）：在验证截止时间内继续尝试
+          captureTimeouts_.fetch_add(1, std::memory_order_relaxed);
         }
       }
     }

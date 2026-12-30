@@ -109,6 +109,28 @@ TEST(BoundedQueueTest, StopTokenWakesBlockedConsumer) {
   EXPECT_FALSE(hasValue);  // 停机返回 nullopt
 }
 
+TEST(BoundedQueueTest, PeakSizeTracksHighWater) {
+  TokenFixture fx;
+  BoundedQueue<int> q(4, OverflowPolicy::DropOldest);
+  EXPECT_EQ(q.peakSize(), 0u);
+  q.push(1, fx.token());
+  q.push(2, fx.token());
+  q.push(3, fx.token());
+  EXPECT_EQ(q.peakSize(), 3u);
+
+  q.pop(fx.token());
+  q.pop(fx.token());  // 深度降到 1
+  q.push(4, fx.token());
+  q.push(5, fx.token());
+  q.push(6, fx.token());  // 深度回到容量 4
+  EXPECT_EQ(q.peakSize(), 4u);
+
+  q.pop(fx.token());
+  q.push(7, fx.token());  // 满后 DropOldest：深度仍为 4，峰值不变
+  EXPECT_EQ(q.peakSize(), 4u);
+  EXPECT_EQ(q.size(), 4u);
+}
+
 TEST(BoundedQueueTest, ZeroCapacityTreatedAsOne) {
   TokenFixture fx;
   BoundedQueue<int> q(0, OverflowPolicy::DropOldest);

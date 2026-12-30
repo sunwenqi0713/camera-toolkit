@@ -7,6 +7,7 @@
 // 核心基础设施
 #include "camera_toolkit/core/error.h"
 #include "camera_toolkit/core/frame.h"
+#include "camera_toolkit/core/latency.h"
 #include "camera_toolkit/core/logger.h"
 #include "camera_toolkit/core/retry.h"
 

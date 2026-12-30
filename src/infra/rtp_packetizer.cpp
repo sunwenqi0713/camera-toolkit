@@ -95,15 +95,21 @@ bool parseNals(const std::vector<uint8_t>& buf, std::vector<NalSpan>* out) {
 }
 
 /**
- * @brief MediaTime → 90 kHz RTP 时间戳（32 位截断）
+ * @brief MediaTime → 90 kHz RTP 时间戳（四舍五入到最近 tick，32 位截断）
+ *
+ * 微秒等非整除时基下必须四舍五入，否则截断误差会逐帧累积（如 33333us 的
+ * 2999.97 tick 若截断为 2999，30fps 相邻帧将偏移 1 tick）。
  * @return 时间基非法时返回 false
  */
 bool toRtpTimestamp(const MediaTime& t, uint32_t* ticks) {
   if (t.num <= 0 || t.den <= 0) return false;
 #if defined(__SIZEOF_INT128__)
-  const __int128 value = static_cast<__int128>(t.pts) * static_cast<__int128>(t.num) * 90000 /
-                         static_cast<__int128>(t.den);
-  *ticks = static_cast<uint32_t>(static_cast<uint64_t>(value));
+  const __int128 numerator = static_cast<__int128>(t.pts) * static_cast<__int128>(t.num) * 90000;
+  const __int128 denominator = static_cast<__int128>(t.den);
+  const __int128 rounded =
+      numerator >= 0 ? (numerator + denominator / 2) / denominator
+                     : -((-numerator + denominator / 2) / denominator);
+  *ticks = static_cast<uint32_t>(static_cast<uint64_t>(rounded));
 #else
   const long double seconds =
       static_cast<long double>(t.pts) * static_cast<long double>(t.num) / static_cast<long double>(t.den);

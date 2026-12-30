@@ -28,6 +28,31 @@ TEST(FramePoolTest, TryAcquireReturnsNullWhenExhausted) {
   EXPECT_FALSE(pool->tryAcquire());  // 池空
 }
 
+TEST(FramePoolTest, PeakInUseTracksHighWater) {
+  auto pool = FramePool::create(256, 3);
+  EXPECT_EQ(pool->peakInUse(), 0u);
+
+  auto a = pool->tryAcquire();
+  auto b = pool->tryAcquire();
+  ASSERT_TRUE(a);
+  ASSERT_TRUE(b);
+  EXPECT_EQ(pool->peakInUse(), 2u);
+
+  a.reset();  // 归还一个后再借两个，累计同时借出 3
+  auto c = pool->tryAcquire();
+  auto d = pool->tryAcquire();
+  ASSERT_TRUE(c);
+  ASSERT_TRUE(d);
+  EXPECT_EQ(pool->peakInUse(), 3u);
+
+  b.reset();
+  c.reset();
+  d.reset();
+  auto e = pool->tryAcquire();
+  ASSERT_TRUE(e);
+  EXPECT_EQ(pool->peakInUse(), 3u);  // 仍保持历史峰值
+}
+
 TEST(FramePoolTest, ReleasedFrameReturnsToPool) {
   auto pool = FramePool::create(256, 1);
   {

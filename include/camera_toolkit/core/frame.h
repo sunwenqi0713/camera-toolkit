@@ -408,6 +408,11 @@ class FramePool : public std::enable_shared_from_this<FramePool> {
     std::lock_guard<std::mutex> lk(mutex_);
     return freeList_.size();
   }
+  /** @brief 历史最大同时借出帧数（高水位，用于帧池容量调优） */
+  std::size_t peakInUse() const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return peakInUse_;
+  }
 
  private:
   FramePool(std::size_t capacityBytes, std::size_t count) : capacityBytes_(capacityBytes) {
@@ -424,6 +429,8 @@ class FramePool : public std::enable_shared_from_this<FramePool> {
   FramePtr takeLocked() {
     const std::size_t idx = freeList_.back();
     freeList_.pop_back();
+    const std::size_t inUse = storage_.size() - freeList_.size();
+    if (inUse > peakInUse_) peakInUse_ = inUse;
     auto self = shared_from_this();
     return FramePtr(new FrameBuffer(storage_[idx].data(), capacityBytes_),
                     [self, idx](FrameBuffer* fb) {
@@ -443,6 +450,7 @@ class FramePool : public std::enable_shared_from_this<FramePool> {
   std::size_t capacityBytes_;
   std::vector<std::vector<uint8_t>> storage_;
   std::vector<std::size_t> freeList_;
+  std::size_t peakInUse_ = 0;
   bool closed_ = false;
   mutable std::mutex mutex_;
   std::condition_variable cv_;

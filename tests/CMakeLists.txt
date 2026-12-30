@@ -47,6 +47,9 @@ add_core_test(test_bounded_queue)
 add_core_test(test_frame_pool)
 add_core_test(test_retry)
 
+# 端到端延迟分位统计（header-only，不依赖 FFmpeg）
+add_core_test(test_latency_tracker)
+
 # 内部 Annex B NAL 解析器（header-only，不依赖 FFmpeg）
 add_core_test(test_h264_nal)
 target_include_directories(test_h264_nal PRIVATE ${CMAKE_SOURCE_DIR}/src)
@@ -54,3 +57,7 @@ target_include_directories(test_h264_nal PRIVATE ${CMAKE_SOURCE_DIR}/src)
 # 内部 H.264 AU 组装器（header-only，不依赖 FFmpeg）
 add_core_test(test_au_assembler)
 target_include_directories(test_au_assembler PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+# 内部采集媒体时间跟踪器（header-only，不依赖 V4L2）
+add_core_test(test_capture_time)
+target_include_directories(test_capture_time PRIVATE ${CMAKE_SOURCE_DIR}/src)

@@ -280,6 +280,9 @@ TEST(PipelineTest, StopsCleanlyWhenNoFrames) {
   Pipeline pipeline(std::move(comps), PipelineConfig{});
   ASSERT_TRUE(pipeline.start().has_value());
   ASSERT_TRUE(waitFor([&] { return srcPtr->frameCalls() >= 2; }));
+  // 默认失帧阈值禁用：偶发/持续超时仅累计计数并继续等待，不升级为源故障
+  EXPECT_EQ(pipeline.state(), PipelineState::Running);
+  EXPECT_GT(pipeline.stats().captureTimeouts, 0u);
   pipeline.stop();
 
   EXPECT_EQ(pipeline.state(), PipelineState::Stopped);
@@ -559,10 +562,12 @@ TEST(PipelineStartupTest, ImmediateFatalFirstFrameReportsSingleFaultAndCleansUp)
   ASSERT_TRUE(r.has_value());
 
   EXPECT_TRUE(waitFor([&] { return pipeline.state() == PipelineState::Faulted; }));
+  EXPECT_FALSE(pipeline.cleanupCompleted());  // Faulted 仅确立根因，回收需 stop()
   pipeline.stop();
   pipeline.stop();
 
   EXPECT_EQ(pipeline.state(), PipelineState::Faulted);
+  EXPECT_TRUE(pipeline.cleanupCompleted());
   EXPECT_EQ(recorder.count(PipelineEventType::Faulted), 1);
   auto faultEvent = recorder.first(PipelineEventType::Faulted);
   ASSERT_TRUE(faultEvent.has_value());
@@ -582,6 +587,7 @@ TEST(PipelineStartupTest, RepeatedStopAfterNormalRunIsIdempotent) {
   cfg.frameTimeout = Duration{10};
   Pipeline pipeline(std::move(comps), cfg);
   ASSERT_TRUE(pipeline.start().has_value());
+  EXPECT_FALSE(pipeline.cleanupCompleted());
   EXPECT_TRUE(waitFor([&] { return srcPtr->produced() >= 2; }));
   pipeline.stop();
   pipeline.stop();
@@ -589,6 +595,45 @@ TEST(PipelineStartupTest, RepeatedStopAfterNormalRunIsIdempotent) {
   EXPECT_EQ(srcPtr->starts(), 1);
   EXPECT_EQ(srcPtr->stops(), 1);
   EXPECT_EQ(pipeline.state(), PipelineState::Stopped);
+  EXPECT_TRUE(pipeline.cleanupCompleted());
+  EXPECT_FALSE(detail::PipelineTestAccess::hasActiveThreads(pipeline));
+}
+
+TEST(PipelineStartupTest, ConcurrentStopDuringSourceStartCancelsAndWaitsForCleanup) {
+  auto source = std::make_unique<test::FakeSource>(64, 36, 10);
+  auto* srcPtr = source.get();
+  srcPtr->blockInStart(true);  // start 阻塞在设备启动，直到 stop 发出取消
+  EventRecorder recorder;
+
+  PipelineComponents comps;
+  comps.source = std::move(source);
+  comps.sink = std::make_shared<NullSink>();
+  PipelineConfig cfg;
+  cfg.onEvent = recorder.callback();
+
+  Pipeline pipeline(std::move(comps), cfg);
+
+  Result<void> startResult = ok();
+  std::thread starter([&] { startResult = pipeline.start(); });
+  ASSERT_TRUE(waitFor([&] { return srcPtr->isBlockedInStart(); }));
+
+  // start 的阻塞阶段不持生命周期锁：并发 stop 发起取消并等待 start 收敛后完成回收
+  std::atomic<bool> stopOk{false};
+  std::thread stopper([&] {
+    auto sr = pipeline.stop(StopMode::Abort, Duration{0});
+    stopOk.store(sr.has_value());
+  });
+  starter.join();
+  stopper.join();
+
+  EXPECT_TRUE(stopOk.load());
+  ASSERT_FALSE(startResult.has_value());
+  EXPECT_EQ(startResult.error().code, ErrorCode::Cancelled);
+  EXPECT_EQ(pipeline.state(), PipelineState::Stopped);
+  EXPECT_TRUE(pipeline.cleanupCompleted());
+  EXPECT_EQ(recorder.count(PipelineEventType::Faulted), 0);
+  EXPECT_EQ(srcPtr->starts(), 1);
+  EXPECT_EQ(srcPtr->stops(), 1);  // 启动成功的源只停止一次
   EXPECT_FALSE(detail::PipelineTestAccess::hasActiveThreads(pipeline));
 }
 
@@ -859,6 +904,36 @@ TEST(PipelineCancelTest, AbortCancelsBackoffWaitPromptly) {
   EXPECT_EQ(srcPtr->resets(), 0);
 }
 
+TEST(PipelineCancelTest, CancelledResetFailureDoesNotExhaustBudgetOrFault) {
+  auto source = std::make_unique<test::FakeSource>(64, 36, 100);
+  auto* srcPtr = source.get();
+  srcPtr->failNextFrames(1, ErrorCode::DeviceError);
+  srcPtr->blockInReset(true);  // reset 阻塞到取消，然后返回失败
+  EventRecorder recorder;
+  PipelineComponents comps;
+  comps.source = std::move(source);
+  comps.sink = std::make_shared<NullSink>();
+  PipelineConfig cfg;
+  cfg.frameTimeout = Duration{20};
+  cfg.sourceRetry = RetryPolicy{1, Duration{0}, Duration{0}, 1.0};  // 唯一一次恢复尝试
+  cfg.recoveryVerifyTimeout = Duration{500};
+  cfg.onEvent = recorder.callback();
+
+  Pipeline pipeline(std::move(comps), cfg);
+  ASSERT_TRUE(pipeline.start().has_value());
+  ASSERT_TRUE(waitFor([&] { return srcPtr->isBlockedInReset(); }));
+
+  // 在唯一一次恢复尝试的 reset 进行中取消：reset 返回失败不得被当作预算耗尽
+  pipeline.requestStop();
+  auto sr = pipeline.stop(StopMode::Abort, Duration{0});
+  EXPECT_TRUE(sr.has_value());
+  EXPECT_EQ(pipeline.state(), PipelineState::Stopped);
+  EXPECT_EQ(recorder.count(PipelineEventType::RecoveryExhausted), 0);
+  EXPECT_EQ(recorder.count(PipelineEventType::Faulted), 0);
+  EXPECT_EQ(srcPtr->resets(), 1);
+  EXPECT_FALSE(detail::PipelineTestAccess::hasActiveThreads(pipeline));
+}
+
 TEST(PipelineCancelTest, AbortCancelsBlockedTransportSendWithoutFault) {
   auto source = std::make_unique<test::FakeSource>(64, 36, 100, Duration{1});
   auto encoder = std::make_unique<test::FakeEncoder>();
@@ -889,6 +964,127 @@ TEST(PipelineCancelTest, AbortCancelsBlockedTransportSendWithoutFault) {
   EXPECT_LT(elapsed, 1000);
   EXPECT_EQ(pipeline.state(), PipelineState::Stopped);
   EXPECT_EQ(recorder.count(PipelineEventType::Faulted), 0);
+}
+
+// A9 替身测试：发送阻塞时上游不卡死，按策略丢弃并产生有界背压；Abort 及时回收
+TEST(PipelineCancelTest, BlockedTransportDoesNotStallCaptureAndAbortIsPrompt) {
+  auto source = std::make_unique<test::FakeSource>(64, 36, 400, Duration{1});
+  auto encoder = std::make_unique<test::FakeEncoder>();
+  auto transport = std::make_unique<test::FakeTransport>();
+  auto* txPtr = transport.get();
+  txPtr->setBlockSend(true);
+  EventRecorder recorder;
+
+  PipelineComponents comps;
+  comps.source = std::move(source);
+  comps.encoder = std::move(encoder);
+  comps.transport = std::move(transport);
+  comps.sink = std::make_shared<NullSink>();
+  PipelineConfig cfg;
+  cfg.frameTimeout = Duration{20};
+  cfg.rawQueueDepth = 2;
+  cfg.encodedQueueDepth = 1;
+  cfg.rawPolicy = OverflowPolicy::DropOldest;
+  cfg.encodedPolicy = OverflowPolicy::Block;
+  cfg.onEvent = recorder.callback();
+
+  Pipeline pipeline(std::move(comps), cfg);
+  ASSERT_TRUE(pipeline.start().has_value());
+  ASSERT_TRUE(waitFor([&] { return txPtr->isBlockedInSend(); }));
+
+  // 输出阻塞在发送：处理线程阻塞在输出队列入队，采集仍继续并按 DropOldest 丢最旧帧
+  ASSERT_TRUE(waitFor([&] {
+    const auto cur = pipeline.stats();
+    return cur.droppedRaw > 0 && cur.captured >= 20;
+  }));
+  const auto st = pipeline.stats();
+  EXPECT_GE(st.captured, 20u);
+  EXPECT_EQ(st.rawQueueHighWater, 2u);
+  EXPECT_EQ(st.outputQueueHighWater, 1u);
+  EXPECT_EQ(st.latency.samples, 0u);  // 尚无成功交付项
+
+  const auto t0 = std::chrono::steady_clock::now();
+  auto sr = pipeline.stop(StopMode::Abort, Duration{0});
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - t0)
+                           .count();
+  EXPECT_TRUE(sr.has_value());
+  EXPECT_LT(elapsed, 1000);
+  EXPECT_EQ(pipeline.state(), PipelineState::Stopped);
+  EXPECT_TRUE(pipeline.cleanupCompleted());
+  EXPECT_EQ(recorder.count(PipelineEventType::Faulted), 0);
+  EXPECT_FALSE(detail::PipelineTestAccess::hasActiveThreads(pipeline));
+}
+
+TEST(PipelineCancelTest, DrainWithBlockedTransportTimesOutAndUpgradesToAbort) {
+  auto source = std::make_unique<test::FakeSource>(64, 36, 400, Duration{1});
+  auto encoder = std::make_unique<test::FakeEncoder>();
+  auto transport = std::make_unique<test::FakeTransport>();
+  auto* txPtr = transport.get();
+  txPtr->setBlockSend(true);
+  EventRecorder recorder;
+
+  PipelineComponents comps;
+  comps.source = std::move(source);
+  comps.encoder = std::move(encoder);
+  comps.transport = std::move(transport);
+  comps.sink = std::make_shared<NullSink>();
+  PipelineConfig cfg;
+  cfg.frameTimeout = Duration{20};
+  cfg.onEvent = recorder.callback();
+
+  Pipeline pipeline(std::move(comps), cfg);
+  ASSERT_TRUE(pipeline.start().has_value());
+  ASSERT_TRUE(waitFor([&] { return txPtr->isBlockedInSend(); }));
+
+  // 发送阻塞导致 Drain 预算耗尽：升级 Abort，取消唤醒发送，返回 Timeout 且有界
+  const auto t0 = std::chrono::steady_clock::now();
+  auto sr = pipeline.stop(StopMode::Drain, Duration{120});
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - t0)
+                           .count();
+  ASSERT_FALSE(sr.has_value());
+  EXPECT_EQ(sr.error().code, ErrorCode::Timeout);
+  EXPECT_GE(elapsed, 100);
+  EXPECT_LT(elapsed, 2000);
+  EXPECT_EQ(pipeline.state(), PipelineState::Stopped);
+  EXPECT_TRUE(pipeline.cleanupCompleted());
+  EXPECT_EQ(recorder.count(PipelineEventType::Faulted), 0);
+  EXPECT_FALSE(detail::PipelineTestAccess::hasActiveThreads(pipeline));
+}
+
+TEST(PipelineMetricsTest, ReportsQueueHighWaterAndDeliveryLatency) {
+  auto source = std::make_unique<test::FakeSource>(64, 36, 200, Duration{1});
+  auto encoder = std::make_unique<test::FakeEncoder>();
+  auto transport = std::make_unique<test::FakeTransport>();
+  auto* txPtr = transport.get();
+
+  PipelineComponents comps;
+  comps.source = std::move(source);
+  comps.encoder = std::move(encoder);
+  comps.transport = std::move(transport);
+  comps.sink = std::make_shared<NullSink>();
+  PipelineConfig cfg;
+  cfg.frameTimeout = Duration{20};
+  cfg.rawQueueDepth = 4;
+  cfg.encodedQueueDepth = 4;
+
+  Pipeline pipeline(std::move(comps), cfg);
+  ASSERT_TRUE(pipeline.start().has_value());
+  ASSERT_TRUE(waitFor([&] { return pipeline.stats().latency.samples >= 3; }));
+  auto sr = pipeline.stop(StopMode::Drain, Duration{1500});
+  ASSERT_TRUE(sr.has_value());
+
+  const auto st = pipeline.stats();
+  EXPECT_GE(st.rawQueueHighWater, 1u);
+  EXPECT_LE(st.rawQueueHighWater, 4u);
+  EXPECT_GE(st.outputQueueHighWater, 1u);
+  EXPECT_LE(st.outputQueueHighWater, 4u);
+  EXPECT_GE(st.latency.samples, 3u);
+  EXPECT_LE(st.latency.p50Micros, st.latency.p95Micros);
+  EXPECT_LE(st.latency.p95Micros, st.latency.p99Micros);
+  EXPECT_LE(st.latency.p99Micros, st.latency.maxMicros);
+  EXPECT_GT(txPtr->packetCount(), 0u);
 }
 
 TEST(PipelineRecoveryTest, PersistentSourceFailureExhaustsBudgetWithoutFalseRecovery) {
@@ -1445,6 +1641,82 @@ TEST(PipelineStartupTest, RequestStopBetweenStartStepsCancelsToStoppedWithoutFau
   EXPECT_EQ(pipeline.state(), PipelineState::Stopped);
   EXPECT_EQ(recorder.count(PipelineEventType::Faulted), 0);
   EXPECT_EQ(srcPtr->stops(), 1);  // 已成功启动的源只停止一次
+  EXPECT_FALSE(detail::PipelineTestAccess::hasActiveThreads(pipeline));
+}
+
+TEST(PipelineRecoveryTest, SourceStallEscalatesToFaultWhenNoFrames) {
+  auto source = std::make_unique<test::FakeSource>(320, 240, 0);  // 立即且持续 Timeout
+  auto* srcPtr = source.get();
+  EventRecorder recorder;
+  PipelineComponents comps;
+  comps.source = std::move(source);
+  comps.sink = std::make_shared<NullSink>();
+  PipelineConfig cfg;
+  cfg.frameTimeout = Duration{5};
+  cfg.sourceStallTimeout = Duration{25};
+  cfg.recoveryVerifyTimeout = Duration{15};
+  cfg.sourceRetry = RetryPolicy{2, Duration{2}, Duration{5}, 1.0};
+  cfg.onEvent = recorder.callback();
+
+  Pipeline pipeline(std::move(comps), cfg);
+  ASSERT_TRUE(pipeline.start().has_value());
+  ASSERT_TRUE(waitFor([&] { return pipeline.state() == PipelineState::Faulted; }));
+
+  // 失帧计数与最近成功采集时刻驱动升级：仅在阈值到期后进入源故障恢复
+  const auto stats = pipeline.stats();
+  EXPECT_GT(stats.captureTimeouts, 0u);
+  EXPECT_EQ(stats.captured, 0u);
+  EXPECT_EQ(srcPtr->resets(), 2);  // sourceRetry 两次尝试（验证期超时继续消耗同一预算）
+  const auto stageErr = recorder.first(PipelineEventType::StageError);
+  ASSERT_TRUE(stageErr.has_value());
+  EXPECT_EQ(stageErr->stage, PipelineStage::Source);
+  EXPECT_EQ(stageErr->error.code, ErrorCode::Timeout);
+  EXPECT_NE(stageErr->error.message().find("source stalled"), std::string::npos);
+  EXPECT_EQ(recorder.count(PipelineEventType::RecoveryAttempt), 2);
+  EXPECT_EQ(recorder.count(PipelineEventType::RecoveryExhausted), 1);
+  EXPECT_EQ(recorder.count(PipelineEventType::Recovered), 0);
+  const auto faulted = recorder.first(PipelineEventType::Faulted);
+  ASSERT_TRUE(faulted.has_value());
+  EXPECT_EQ(faulted->stage, PipelineStage::Source);
+  EXPECT_EQ(faulted->error.code, ErrorCode::Timeout);
+
+  pipeline.stop(StopMode::Abort, Duration{0});
+  EXPECT_EQ(pipeline.state(), PipelineState::Faulted);
+  EXPECT_FALSE(detail::PipelineTestAccess::hasActiveThreads(pipeline));
+}
+
+TEST(PipelineRecoveryTest, SourceStallRecoveryAcceptsFreshFrame) {
+  auto source = std::make_unique<test::FakeSource>(320, 240, 0);
+  auto* srcPtr = source.get();
+  source->produceFramesAfterReset(1);  // 重开设备后产出 1 帧用于验证
+  EventRecorder recorder;
+  PipelineComponents comps;
+  comps.source = std::move(source);
+  comps.sink = std::make_shared<NullSink>();
+  PipelineConfig cfg;
+  cfg.frameTimeout = Duration{5};
+  cfg.sourceStallTimeout = Duration{60};
+  cfg.recoveryVerifyTimeout = Duration{200};
+  cfg.sourceRetry = RetryPolicy{3, Duration{2}, Duration{5}, 1.0};
+  cfg.onEvent = recorder.callback();
+
+  Pipeline pipeline(std::move(comps), cfg);
+  ASSERT_TRUE(pipeline.start().has_value());
+  ASSERT_TRUE(waitFor([&] {
+    return recorder.contains(PipelineEventType::Recovered, PipelineStage::Source) &&
+           pipeline.stats().captured >= 1;
+  }));
+
+  EXPECT_GE(srcPtr->resets(), 1);
+  EXPECT_EQ(recorder.count(PipelineEventType::RecoveryExhausted), 0);
+  EXPECT_FALSE(recorder.contains(PipelineEventType::Faulted, PipelineStage::Source));
+  const auto stageErr = recorder.first(PipelineEventType::StageError);
+  ASSERT_TRUE(stageErr.has_value());
+  EXPECT_NE(stageErr->error.message().find("source stalled"), std::string::npos);
+  EXPECT_GE(pipeline.stats().captured, 1u);
+
+  pipeline.stop(StopMode::Abort, Duration{0});
+  EXPECT_EQ(pipeline.state(), PipelineState::Stopped);
   EXPECT_FALSE(detail::PipelineTestAccess::hasActiveThreads(pipeline));
 }
 

@@ -174,6 +174,29 @@ TEST(RtpPacketizerTest, TimestampSupportsOtherTimeBase) {
   EXPECT_EQ(rtpTimestamp(p[0]), 9000u);
 }
 
+TEST(RtpPacketizerTest, MicrosecondTimeBaseRoundsToNearestRtpTick) {
+  RtpPacketizer packer(PacketizerParams{});
+  std::vector<uint8_t> bytes;
+  appendNal(bytes, makeNal(1, 10, 0x40), true);
+
+  // 30fps 采集时间戳为微秒时基：33333us = 2999.97 tick，四舍五入后仍相差 3000
+  auto p0 = packetizeAll(packer, makeAu(bytes, MediaTime{0, 1, 1000000}));
+  auto p1 = packetizeAll(packer, makeAu(bytes, MediaTime{33333, 1, 1000000}));
+  auto p2 = packetizeAll(packer, makeAu(bytes, MediaTime{66667, 1, 1000000}));
+  auto p3 = packetizeAll(packer, makeAu(bytes, MediaTime{100000, 1, 1000000}));
+  auto pSkip = packetizeAll(packer, makeAu(bytes, MediaTime{166667, 1, 1000000}));  // 跳过 1 帧
+  ASSERT_EQ(p0.size(), 1u);
+  ASSERT_EQ(p1.size(), 1u);
+  ASSERT_EQ(p2.size(), 1u);
+  ASSERT_EQ(p3.size(), 1u);
+  ASSERT_EQ(pSkip.size(), 1u);
+  EXPECT_EQ(rtpTimestamp(p0[0]), 0u);
+  EXPECT_EQ(rtpTimestamp(p1[0]), 3000u);
+  EXPECT_EQ(rtpTimestamp(p2[0]), 6000u);
+  EXPECT_EQ(rtpTimestamp(p3[0]), 9000u);
+  EXPECT_EQ(rtpTimestamp(pSkip[0]) - rtpTimestamp(p3[0]), 6000u);
+}
+
 TEST(RtpPacketizerTest, AccessUnitSharesTimestampAndOnlyLastPacketHasMarker) {
   PacketizerParams params;
   params.maxPacketLength = 100;

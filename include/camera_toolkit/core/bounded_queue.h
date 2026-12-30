@@ -9,6 +9,7 @@
  */
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -64,6 +65,10 @@ class BoundedQueue {
       }
 
       queue_.push_back(std::move(item));
+      const size_t depth = queue_.size();
+      if (depth > peakSize_.load(std::memory_order_relaxed)) {
+        peakSize_.store(depth, std::memory_order_relaxed);
+      }
     }
     (void)evicted;  // 仅 DropOldest 路径写入，锁外析构
     notEmpty_.notify_one();
@@ -152,6 +157,8 @@ class BoundedQueue {
   }
 
   size_t capacity() const noexcept { return capacity_; }
+  /** @brief 历史最大队列深度（高水位，用于背压调优） */
+  size_t peakSize() const noexcept { return peakSize_.load(std::memory_order_relaxed); }
   bool cancelled() const {
     std::lock_guard<std::mutex> lk(mutex_);
     return cancelled_;
@@ -169,6 +176,7 @@ class BoundedQueue {
   std::condition_variable notEmpty_;
   std::condition_variable notFull_;
   std::deque<T> queue_;
+  std::atomic<size_t> peakSize_{0};
   bool closed_ = false;
   bool cancelled_ = false;
 };

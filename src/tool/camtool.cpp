@@ -40,6 +40,26 @@ int parseIntArg(char optChar, const char* value) {
   }
 }
 
+/** @brief 解析 WxH 尺寸参数（如 1280x720），非法输入抛 std::runtime_error */
+camera_toolkit::OutputSize parseSizeArg(const char* value) {
+  const std::string text(value);
+  const auto sep = text.find_first_of("xX");
+  if (sep == std::string::npos) {
+    throw std::runtime_error(std::string("invalid size for -T (expected WxH): '") + text + "'");
+  }
+  auto parsePart = [&](const std::string& part) -> int {
+    try {
+      size_t consumed = 0;
+      const int v = std::stoi(part, &consumed);
+      if (part.empty() || part[consumed] != '\0') throw std::invalid_argument("trailing characters");
+      return v;
+    } catch (const std::exception&) {
+      throw std::runtime_error(std::string("invalid size for -T (expected WxH): '") + text + "'");
+    }
+  };
+  return camera_toolkit::OutputSize{parsePart(text.substr(0, sep)), parsePart(text.substr(sep + 1))};
+}
+
 void displayUsage() {
   std::cout << "Usage: camtool [options]\n"
             << "-? help\n"
@@ -55,6 +75,7 @@ void displayUsage() {
             << "-c capture pixel format 0:YUYV, 1:YUV420 (YUYV)\n"
             << "-w width (640)\n"
             << "-h height (480)\n"
+            << "-T target size WxH for convert/encode (same as source, e.g. 1280x720)\n"
             << "-r bitrate kbps (1000)\n"
             << "-f fps (15)\n"
             << "-t chroma interleaved (0)\n"
@@ -74,7 +95,7 @@ int main(int argc, char* argv[]) {
   PipelineSpec cfg;
   int stage = 0b0011;  // 默认：转换 + 编码
 
-  static const char* optString = "?vdi:o:Oa:p:w:h:r:f:t:g:s:c:";
+  static const char* optString = "?vdi:o:Oa:p:w:h:T:r:f:t:g:s:c:";
   int opt;
   try {
     while ((opt = getopt(argc, argv, optString)) != -1) {
@@ -103,6 +124,7 @@ int main(int argc, char* argv[]) {
               cfg.encoder.encHeight = hgt;
           break;
         }
+        case 'T': cfg.targetSize = parseSizeArg(optarg); break;
         case 'r': cfg.encoder.bitrate = parseIntArg('r', optarg); break;
         case 'f': cfg.source.frameRate = cfg.encoder.fps = parseIntArg('f', optarg); break;
         case 't': cfg.encoder.chromaInterleave = (parseIntArg('t', optarg) != 0); break;

@@ -5,6 +5,10 @@
  * - 工厂 create() 构造期返回 Result（不再抛异常出接口）；
  * - nextFrame() 产出拥有型 FramePtr（来自 FramePool），按协商出的实际格式与
  *   行跨距填充平面布局，DQBUF 后在所有退出路径归还内核缓冲区；
+ * - 请求格式仅作协商输入：设备返回的宽高/像素格式在合法范围内即被接受，
+ *   format() 返回协商后的实际格式，由工厂据此推导转换/编码计划；
+ * - 媒体时间优先使用可验证的单调设备时间戳（相对首帧归零），缺失或倒退时回退
+ *   到出队时刻的单调采集时刻；重置/重开流后校正新的时间原点；
  * - reset(Deadline) 在截止时间内重开设备，cancel() 可唤醒等待；
  * - 图像控制（亮度/对比度/饱和度）按 ICameraControl 与采集职责分离。
  */
@@ -28,7 +32,7 @@ class V4l2Source : public IVideoSource, public ICameraControl {
  public:
   /**
    * @brief 工厂：打开并初始化设备
-   * @param params 采集参数（设备名/分辨率/像素格式/帧率）
+   * @param params 采集参数（设备名/分辨率/像素格式/帧率，作为协商请求）
    * @param pool 帧池，nextFrame 从中获取拥有型帧；其 capacityBytes 必须 >= V4L2 sizeimage
    * @return 成功返回实例；失败返回 Result 错误（内部异常被捕获并转换，绝不抛出）
    */

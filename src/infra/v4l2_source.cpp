@@ -17,11 +17,13 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <string>
 #include <vector>
 
 #include "camera_toolkit/core/logger.h"
+#include "capture_time.h"
 #include "pixfmt.h"
 
 namespace camera_toolkit {
@@ -140,6 +142,7 @@ class V4l2Source::Impl {
     if (xioctl(fd_, VIDIOC_STREAMON, &type) == -1) {
       return makeError(ErrorCode::DeviceError, std::string("VIDIOC_STREAMON failed: ") + std::strerror(errno));
     }
+    timeTracker_.reset();  // 每条新流从首帧重新起算媒体时间原点
     log::info("V4l2Source started");
     return ok();
   }
@@ -211,11 +214,26 @@ class V4l2Source::Impl {
     if (buf.index >= buffers_.size()) {
       return makeError(ErrorCode::DeviceError, "V4L2 buffer index out of range: " + std::to_string(buf.index));
     }
+    // 回退出队时刻（微秒）：设备时间戳不可信时用它作为单调采集时刻
+    const auto dequeueUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
 
     if (!fillFrame(*frame, buffers_[buf.index])) {
       return makeError(ErrorCode::DeviceError, "V4L2 buffer does not match negotiated format layout");
     }
-    frame->setTime(MediaTime{frameCounter_++, 1, params_.frameRate});
+
+    detail::CaptureTimestamp ts;
+    ts.captureMonotonicUs = dequeueUs;
+    ts.deviceTimestampUs = static_cast<std::int64_t>(buf.timestamp.tv_sec) * 1000000 +
+                           static_cast<std::int64_t>(buf.timestamp.tv_usec);
+    ts.hasDeviceTimestamp = buf.timestamp.tv_sec != 0 || buf.timestamp.tv_usec != 0;
+#ifdef V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC
+    ts.deviceMonotonic = (buf.flags & V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC) != 0;
+#else
+    ts.deviceMonotonic = false;
+#endif
+    frame->setTime(timeTracker_.next(ts));
 
     if (!guard.release()) {
       return makeError(ErrorCode::DeviceError, std::string("VIDIOC_QBUF failed: ") + std::strerror(errno));
@@ -412,12 +430,16 @@ class V4l2Source::Impl {
       throw InitError{ErrorCode::DeviceError, std::string("VIDIOC_S_FMT failed: ") + std::strerror(errno)};
     }
 
+    // 实际输入以设备协商结果为准（宽高/像素格式可能与请求不同），由工厂按实际格式推导计划
     if (static_cast<int>(fmt.fmt.pix.width) != params_.width ||
         static_cast<int>(fmt.fmt.pix.height) != params_.height) {
-      throw InitError{ErrorCode::DeviceError,
-                      "Set resolution to (" + std::to_string(params_.width) + ", " +
-                          std::to_string(params_.height) + ") failed, camera supports (" +
-                          std::to_string(fmt.fmt.pix.width) + ", " + std::to_string(fmt.fmt.pix.height) + ")"};
+      log::warn("V4l2Source: device negotiated " + std::to_string(fmt.fmt.pix.width) + "x" +
+                std::to_string(fmt.fmt.pix.height) + " instead of requested " +
+                std::to_string(params_.width) + "x" + std::to_string(params_.height));
+    }
+    if (fmt.fmt.pix.pixelformat != toV4L2Format(params_.pixelFormat)) {
+      log::warn("V4l2Source: device negotiated pixel format " + std::to_string(fmt.fmt.pix.pixelformat) +
+                " instead of requested " + std::to_string(toV4L2Format(params_.pixelFormat)));
     }
 
     // 记录实际协商格式与行跨距（驱动可能返回对齐后的 bytesperline）
@@ -576,7 +598,7 @@ class V4l2Source::Impl {
   int bytesPerLine_ = 0;
   FrameFormat actualFormat_{};  ///< 协商后的实际格式（format() 返回）
   std::vector<BufferInfo> buffers_;
-  int64_t frameCounter_ = 0;
+  detail::CaptureTimeTracker timeTracker_;
   std::atomic<bool> cancelled_{false};
 };
 

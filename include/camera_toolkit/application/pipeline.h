@@ -15,10 +15,12 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 #include "camera_toolkit/core/bounded_queue.h"
 #include "camera_toolkit/core/frame.h"
+#include "camera_toolkit/core/latency.h"
 #include "camera_toolkit/core/retry.h"
 #include "camera_toolkit/core/state_machine.h"
 #include "camera_toolkit/core/stoppable_thread.h"
@@ -77,6 +79,7 @@ enum class StopMode {
  */
 struct PipelineStats {
   std::uint64_t captured = 0;          /**< 采集成功且入队的帧数 */
+  std::uint64_t captureTimeouts = 0;   /**< 采集瞬时无帧/池空次数（Timeout/OutOfBuffers，含恢复验证期） */
   std::uint64_t droppedRaw = 0;        /**< 原始队列 DropOldest 实际淘汰帧数 */
   std::uint64_t droppedConvert = 0;    /**< 转换器暂时失败（如池空）丢弃的帧数 */
   std::uint64_t overlayFailures = 0;   /**< 叠加失败并丢弃的帧数 */
@@ -89,6 +92,10 @@ struct PipelineStats {
   std::uint64_t transportRecoveries = 0; /**< 传输恢复验证成功次数 */
   std::size_t rawDepth = 0;            /**< 原始帧队列当前深度 */
   std::size_t outputDepth = 0;         /**< 输出队列当前深度 */
+  std::uint64_t rawQueueHighWater = 0;  /**< 原始帧队列历史最大深度 */
+  std::uint64_t outputQueueHighWater = 0; /**< 输出队列历史最大深度 */
+  std::uint64_t framePoolHighWater = 0; /**< 已注册帧池同时在用槽位峰值之和（不含内部未注册池） */
+  LatencySummary latency;               /**< 采集入队 → 成功交付的端到端延迟（分位基于最近 2048 个样本） */
 };
 
 /**
@@ -115,6 +122,7 @@ struct PipelineConfig {
   OverflowPolicy rawPolicy = OverflowPolicy::DropOldest; /**< 实时优先：丢最旧原始帧 */
   OverflowPolicy encodedPolicy = OverflowPolicy::Block;  /**< 编码后不轻易丢弃 */
   Duration frameTimeout{2000};                           /**< 采集/取帧超时 */
+  Duration sourceStallTimeout{0};                        /**< 持续无帧升级为源故障的阈值；0=禁用（偶发超时仅计数继续等待） */
   Duration drainBudget{2000};                            /**< 默认优雅排空预算 */
   Duration recoveryVerifyTimeout{1000};                  /**< 恢复验证期截止时间 */
   Duration transportTimeout{1000};                       /**< 单次网络发送/重连截止时间 */
@@ -159,6 +167,13 @@ class Pipeline {
 
   PipelineState state() const;
   bool finished() const;
+  /**
+   * @brief 资源回收（线程 join、源停止、帧池关闭）是否已完成
+   *
+   * 正常停止或启动被取消并回收后为 true；进入 Faulted 仅表示首个故障已确立，
+   * 工作线程可能仍在退出，需调用 stop() 完成回收后才返回 true。
+   */
+  bool cleanupCompleted() const;
   PipelineStats stats() const;
   std::optional<Error> lastError() const;
 
@@ -186,6 +201,8 @@ class Pipeline {
   void emitEvent(PipelineEventType type, PipelineStage stage, const Error& err, int attempt = 0) noexcept;
   int64_t nowMillis() const;
   int64_t steadyMillis() const;
+  void recordCaptureTime(std::uint64_t seq);
+  void recordDeliveryTime(std::uint64_t seq);
 
   void cancelAll() noexcept;
   void stopCapture() noexcept;
@@ -207,19 +224,27 @@ class Pipeline {
   StateMachine<PipelineState> fsm_;
 
   std::shared_ptr<detail::StartupGate> gate_;
-  std::mutex lifecycleMutex_;                /**< 串行化 start/stop；requestStop 不取此锁 */
+  std::mutex lifecycleMutex_;                /**< 只保护生命周期状态位，不持锁执行阻塞 I/O/join */
+  std::condition_variable lifecycleCv_;      /**< 并发 start/stop 协调（等待对方完成阻塞阶段） */
+  bool startInProgress_ = false;             /**< start() 阻塞阶段进行中（受 lifecycleMutex_ 保护） */
+  bool stopInProgress_ = false;              /**< stop() 阻塞阶段进行中（受 lifecycleMutex_ 保护） */
   ThreadLauncher threadLauncher_;            /**< 默认为空（StoppableThread）；测试可注入失败 */
   std::atomic<bool> abortRequested_{false};  /**< requestStop/Abort 请求 */
   std::atomic<bool> drainRequested_{false};  /**< 已进入 Drain：输出侧不得开启新的无限恢复周期 */
   std::atomic<bool> faulted_{false};         /**< 是否已进入 Faulted */
   bool sourceStarted_ = false;               /**< 源已成功启动（只停止一次） */
   bool threadsStarted_ = false;              /**< 三个工作线程均已创建（用于完成标志等待） */
-  bool stopCompleted_ = false;               /**< 已执行过回收（重复 stop 幂等） */
-  std::optional<Error> stopFailure_;         /**< 本次停止的结果（Timeout/根因） */
+  std::atomic<bool> stopCompleted_{false};   /**< 已执行过回收（重复 stop 幂等，cleanupCompleted 查询） */
+  std::optional<Error> stopFailure_;         /**< 本次停止的结果（Timeout/根因，受 lifecycleMutex_ 保护） */
   CompletionState completion_;
 
   mutable std::mutex errorMutex_;
   std::optional<Error> firstError_;
+
+  // 端到端延迟：采集序号 → 入队时刻（稳态微秒），交付成功时取出并记录样本
+  std::mutex latencyMutex_;
+  std::unordered_map<std::uint64_t, std::int64_t> captureSteadyMicros_;
+  LatencyTracker latency_;
 
   // 内部职责对象：处理侧（转换/叠加/编码/恢复/排空）与输出侧（分包/写出/重连/finish）
   std::unique_ptr<detail::FrameProcessor> processor_;
@@ -227,6 +252,7 @@ class Pipeline {
 
   // 统计计数（原子，供 stats() 并发读取）
   std::atomic<std::uint64_t> captured_{0};
+  std::atomic<std::uint64_t> captureTimeouts_{0};
   std::atomic<std::uint64_t> droppedRaw_{0};
   std::atomic<std::uint64_t> droppedOutputQueue_{0}; /**< 输出队列 DropOldest 实际淘汰项数 */
   std::atomic<std::uint64_t> sourceRecoveries_{0};

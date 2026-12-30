@@ -120,6 +120,11 @@ TEST(FactoryValidationTest, RejectsZeroQueueDepth) {
     spec.pipeline.maxAccessUnitBytes = 0;
     expectInvalid(spec, "maxAccessUnitBytes");
   }
+  {
+    auto spec = validEncodeSpec();
+    spec.pipeline.sourceStallTimeout = std::chrono::milliseconds(-1);
+    expectInvalid(spec, "sourceStallTimeout");
+  }
 }
 
 TEST(FactoryValidationTest, RejectsInvalidDimensionsAndFormat) {

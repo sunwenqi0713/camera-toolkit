@@ -226,7 +226,8 @@ bool StreamOutput::enterDegraded(const Error& err, std::uint64_t watermark) {
   return true;
 }
 
-Result<void> StreamOutput::write(const OutputItem& item, Deadline end) {
+Result<void> StreamOutput::write(const OutputItem& item, Deadline end, bool* delivered) {
+  if (delivered) *delivered = false;
   auto draining = [this]() { return drainRequested_.load(std::memory_order_acquire); };
 
   // --- 原始帧直通输出 ---
@@ -313,6 +314,7 @@ Result<void> StreamOutput::write(const OutputItem& item, Deadline end) {
       }
       sentPackets_.fetch_add(1, std::memory_order_relaxed);
       sentBytes_.fetch_add(p.data.size(), std::memory_order_relaxed);
+      if (delivered) *delivered = true;
       if (tx_.degraded && tx_.reconnected) {
         transportRecoveries_.fetch_add(1, std::memory_order_relaxed);
         emitEvent_(PipelineEventType::Recovered, PipelineStage::Transport, tx_.lastError,
@@ -334,6 +336,7 @@ Result<void> StreamOutput::write(const OutputItem& item, Deadline end) {
       }
       sentPackets_.fetch_add(1, std::memory_order_relaxed);
       sentBytes_.fetch_add(wr.value(), std::memory_order_relaxed);
+      if (delivered) *delivered = true;
     }
     return ok();
   }
@@ -417,6 +420,7 @@ Result<void> StreamOutput::write(const OutputItem& item, Deadline end) {
         tx_.reconnected = false;
         tx_.verifyDeadlineMs = 0;
         tx_.backoff.reset();
+        if (delivered) *delivered = true;
         return ok();
       }
       if (oc.kind == AuSendOutcome::PacketizeFailed) {
@@ -448,7 +452,10 @@ Result<void> StreamOutput::write(const OutputItem& item, Deadline end) {
 
     // 正常路径：发送完整 AU
     AuSendOutcome oc = sendAuToTransport(au, end);
-    if (oc.kind == AuSendOutcome::Ok) return ok();
+    if (oc.kind == AuSendOutcome::Ok) {
+      if (delivered) *delivered = true;
+      return ok();
+    }
     if (oc.kind == AuSendOutcome::PacketizeFailed) {
       fault_(PipelineStage::Packetizer, oc.error);
       return oc.error;
@@ -482,6 +489,7 @@ Result<void> StreamOutput::write(const OutputItem& item, Deadline end) {
       fault_(PipelineStage::Packetizer, wr.error);
       return wr.error;
     }
+    if (delivered) *delivered = true;
   }
   return ok();
 }

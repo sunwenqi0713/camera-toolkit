@@ -282,6 +282,7 @@ camtool -d -s 3 -o output.h264
 | `-c N` | 采集像素格式 (0:YUYV, 1:YUV420) | 0 |
 | `-w N` | 视频宽度 | 640 |
 | `-h N` | 视频高度 | 480 |
+| `-T WxH` | 转换/编码目标尺寸（如 `1280x720`；需启用转换或编码） | 与采集尺寸一致 |
 | `-r N` | 码率 (kbps) | 1000 |
 | `-f N` | 帧率 | 15 |
 | `-t N` | 色度交织 (0/1) | 0 |
@@ -377,12 +378,24 @@ public:
     Result<void>  stop(StopMode mode, Duration budget); // Drain 排空（超时转 Abort 返回 Timeout）/ Abort
     PipelineState state() const;                        // Configured/Starting/Running/Draining/Stopping/Stopped/Faulted
     bool          finished() const;
-    PipelineStats stats() const;                        // captured/droppedRaw/encoded/droppedAu/sentPackets/sentBytes/恢复次数/队列深度
+    bool          cleanupCompleted() const;             // 线程 join/源停止/帧池关闭等资源回收是否已完成
+    PipelineStats stats() const;                        // captured/dropped*/encoded/sent*/恢复次数/队列深度/高水位/延迟分位
     std::optional<Error> lastError() const;             // 首个根因（清理错误不覆盖）
 };
 ```
 
-`PipelineSpec::targetSize`（`std::optional<OutputSize>`）可指定缩放目标尺寸；未指定时沿用采集协商出的实际尺寸。
+`PipelineSpec::targetSize`（`std::optional<OutputSize>`）可指定缩放目标尺寸；未指定时沿用采集协商出的实际尺寸；
+命令行工具通过 `-T WxH` 设置同一选项。
+
+`PipelineStats` 的观测字段（原子快照，不保证跨字段严格同一瞬间）：
+- 队列/帧池：`rawDepth`/`outputDepth` 为当前深度，`rawQueueHighWater`/`outputQueueHighWater` 为历史最大深度，
+  `framePoolHighWater` 为 `PipelineComponents::pools` 中已注册帧池同时在用槽位峰值之和；
+- 端到端延迟 `latency`（`LatencySummary`）：仅统计**成功交付**（发送或写入成功）的输出项，从采集入队时刻到
+  输出完成时刻，单位微秒；`samples` 为累计样本数，`p50Micros`/`p95Micros`/`p99Micros`/`maxMicros` 基于最近
+  2048 个样本（有界内存，反映稳态分布）。
+
+`Pipeline::cleanupCompleted()` 仅在 `stop()` 完成回收或启动阶段被取消并完成回滚后返回 true；流水线进入
+`Faulted` 只表示首错已确立，工作线程可能仍在退出，需调用 `stop()` 完成回收。
 `buildStandardPipeline` 在分配帧池、打开设备、联网或创建文件**之前**完成静态校验：无编码却启用打包、
 网络与文件同时启用、无效尺寸/容量溢出、零队列深度、启用网络但地址或端口无效、非法 `targetSize`/`pad`
 等均返回 `InvalidArgument` 且不产生外部副作用。
@@ -428,6 +441,7 @@ PipelineConfig cfg;
 cfg.sourceRetry    = {5,  std::chrono::milliseconds(200), std::chrono::milliseconds(3000), 2.0};
 cfg.encoderRetry   = {3,  std::chrono::milliseconds(50),  std::chrono::milliseconds(1000), 2.0};
 cfg.transportRetry = {-1, std::chrono::milliseconds(200), std::chrono::milliseconds(5000), 2.0};  // -1 = 无限重试
+cfg.sourceStallTimeout = std::chrono::milliseconds(0);        // 持续无帧升级为源故障的阈值；0 = 禁用（仅计数继续等待）
 cfg.recoveryVerifyTimeout = std::chrono::milliseconds(1000);  // 源/编码器/传输恢复验证期截止
 cfg.maxAccessUnitBytes = 8 * 1024 * 1024;                     // 单个编码 AU 字节上限（超限 Fatal）
 
@@ -443,6 +457,11 @@ cfg.onEvent = [](const PipelineEvent& e) {  // 工作线程调用：须线程安
 - **采集**：设备错误后按退避重试 `source->reset(deadline)`（V4L2 完整重开设备，覆盖 USB 拔插）。
   reset 成功只进入验证期：首个布局合法且格式与协商一致的新帧才上报 `Recovered`；验证期失败继续消耗
   **同一预算**并复用退避计数，预算耗尽才 `Faulted`（reset 成功但持续取帧失败不会误报恢复）。
+  采集超时/池空等瞬时错误累计计入 `stats.captureTimeouts` 并记录最近成功采集时刻；配置
+  `sourceStallTimeout > 0` 后，持续无帧达到阈值才升级为源故障进入同一恢复周期（默认 0 仅继续等待）。
+  V4L2 请求格式仅作协商输入：设备返回的宽高/像素格式在合法范围内即被接受，`format()` 返回实际格式并由
+  工厂重新推导计划；采集媒体时间优先使用设备声明的单调时间戳（相对首帧归零），缺失/非单调/倒退时
+  回退到出队时刻的单调采集时刻，重开流后校正新的时间原点。
 - **编码**：适配器按输入 PTS 映射采集序号，按有理数重标定到编码时基并输出实际包 PTS/DTS；
   按 Annex B NAL 边界组装完整 AU（支持参数集/分片跨包合并与单包多 AU 拆分），`idr` 仅依据实际
   码流的 IDR NAL 判定（不使用容器关键帧标志兜底）。`encode` 失败后 `encoder->reset()` 重建编码上下文并
@@ -484,7 +503,7 @@ cfg.onEvent = [](const PipelineEvent& e) {  // 工作线程调用：须线程安
 | 编码参数 | `EncoderParams` 仅输出尺寸 | `srcWidth/Height` + `encWidth/Height`、`repeatParameterSets`、`maxAccessUnitBytes` | 由最终转换计划推导 |
 | 打包器 | `submit/next` + 时钟构造 | `packetize(const AccessUnit&, const EmitPacket&)`；`RtpPacketizer(const PacketizerParams&)` | 按完整 AU 处理；末 NAL 末包 marker；无时钟依赖 |
 | 传输 | `send(Packet)`、`reconnect()` | `send(Packet, Deadline)`、`reconnect(Deadline)`、`cancel()` | 带截止时间与取消；短写续传 |
-| 源 | `reset()` | `reset(Deadline)`、`cancel()`；`format()` 为协商后实际格式 | 取消可唤醒阻塞采集 |
+| 源 | `reset()` | `reset(Deadline)`、`cancel()`；`format()` 为协商后实际格式 | 取消可唤醒阻塞采集；请求格式仅作协商输入，媒体时间优先设备单调时间戳 |
 | 文件/汇聚 | 无返回值 `write` | `IByteSink::write/finish` 返回 `Result`；`FileSink::create(path, overwrite = false)`（默认拒绝覆盖已有文件）；`NullSink` | `finish` 幂等，失败保留根因 |
 | 工厂 | `PipelineSpec` 仅开关与默认尺寸 | `PipelineSpec::targetSize`（`optional<OutputSize>`）；静态校验前置 | 校验失败不分配帧池/不打开设备/不建文件 |
 | 流水线 | `stop()` 仅优雅停止 | `stop(StopMode, Duration)`、`requestStop()`、`stats()`、`lastError()` | 保留 `stop()` 兼容入口；新增统计与首错查询 |
@@ -492,9 +511,10 @@ cfg.onEvent = [](const PipelineEvent& e) {  // 工作线程调用：须线程安
 
 ### 验证状态
 
-- **已完成（本地 Windows/MinGW GCC 13.1，可移植测试手工编译运行）**：10 个可移植测试共 105 个用例全部通过
-  （帧池/帧布局、有界队列、重试、文件 sink、RTP 打包、配置校验与计划推导、位图叠加、Annex B NAL 解析与
-  H.264 AU 组装、Pipeline 集成含 Drain/Abort/恢复验证截止/统计核对）。CMake 安装、导出与 `find_package`
+- **已完成（本地 Windows/MinGW GCC 13.1，可移植测试手工编译运行）**：12 个可移植测试共 127 个用例全部通过
+  （帧池/帧布局、有界队列、重试、文件 sink、RTP 打包、配置校验与计划推导、位图叠加、采集媒体时间跟踪、
+  Annex B NAL 解析与 H.264 AU 组装、延迟分位统计、Pipeline 集成含 Drain/Abort/恢复验证截止/失帧升级/
+  传输阻塞背压/启动阶段并发停止/统计核对）。CMake 安装、导出与 `find_package`
   脚本使用最小模拟工程验证：动态库消费者无需 FFmpeg 即可配置链接运行，静态安装下仅用
   `camera_toolkit::core` 可配置，静态完整库缺 FFmpeg 时给出提示。
 - **待验证（需 Linux 主机 / 真实 FFmpeg / 板卡）**：

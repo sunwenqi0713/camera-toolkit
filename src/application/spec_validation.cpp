@@ -115,6 +115,9 @@ Result<void> validateStandardSpec(const PipelineSpec& spec) {
   if (spec.pipeline.maxAccessUnitBytes == 0) {
     return invalid("pipeline.maxAccessUnitBytes", "must be greater than zero");
   }
+  if (spec.pipeline.sourceStallTimeout.count() < 0) {
+    return invalid("pipeline.sourceStallTimeout", "must not be negative");
+  }
 
   const bool needYuv = spec.enableConvert || spec.enableEncode;
 
