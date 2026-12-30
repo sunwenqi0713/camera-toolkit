@@ -30,7 +30,26 @@ class StopToken {
 
  private:
   friend class StoppableThread;
+  friend class StopSource;
   explicit StopToken(std::shared_ptr<std::atomic_bool> flag) : flag_(std::move(flag)) {}
+  std::shared_ptr<std::atomic_bool> flag_;
+};
+
+/**
+ * @brief 稳定取消源：取消标志与可移动的线程句柄解耦
+ *
+ * 任意线程可安全调用 request_stop()；持有其 token() 的工作线程共享同一标志。
+ * 便于流水线在启动/停止并发时只操作稳定状态，不访问正在移动赋值的线程对象。
+ */
+class StopSource {
+ public:
+  StopSource() : flag_(std::make_shared<std::atomic_bool>(false)) {}
+
+  void request_stop() noexcept { flag_->store(true, std::memory_order_release); }
+  bool stop_requested() const noexcept { return flag_->load(std::memory_order_acquire); }
+  StopToken token() const noexcept { return StopToken(flag_); }
+
+ private:
   std::shared_ptr<std::atomic_bool> flag_;
 };
 

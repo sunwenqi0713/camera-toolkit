@@ -9,57 +9,42 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <deque>
+#include <limits>
+#include <map>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "camera_toolkit/core/logger.h"
+#include "h264_au_assembler.h"
 #include "infra/pixfmt.h"
 
 namespace camera_toolkit {
 
 namespace {
 
-/** @brief Annex B 码流中的关键 NAL 摘要 */
-struct NalSummary {
-  bool idr = false;
-  bool selfContained = false;  ///< 首个 IDR 之前出现匹配的 SPS 与 PPS
-};
-
-void scanNals(const uint8_t* data, size_t size, NalSummary* out) {
-  bool seenSps = false;
-  bool seenPps = false;
-  size_t pos = 0;
-  while (pos + 3 <= size) {
-    size_t startLen = 0;
-    if (pos + 4 <= size && data[pos] == 0 && data[pos + 1] == 0 && data[pos + 2] == 0 && data[pos + 3] == 1) {
-      startLen = 4;
-    } else if (data[pos] == 0 && data[pos + 1] == 0 && data[pos + 2] == 1) {
-      startLen = 3;
-    }
-    if (startLen == 0) {
-      ++pos;
-      continue;
-    }
-    const size_t nalStart = pos + startLen;
-    if (nalStart >= size) break;
-    const uint8_t type = static_cast<uint8_t>(data[nalStart] & 0x1F);
-    if (type == 7) seenSps = true;
-    if (type == 8) seenPps = true;
-    if (type == 5 && !out->idr) {
-      out->idr = true;
-      out->selfContained = seenSps && seenPps;
-    }
-    // 跳到下一个起始码
-    pos = nalStart;
-    while (pos + 3 <= size) {
-      if (pos + 4 <= size && data[pos] == 0 && data[pos + 1] == 0 && data[pos + 2] == 0 && data[pos + 3] == 1) {
-        break;
-      }
-      if (data[pos] == 0 && data[pos + 1] == 0 && data[pos + 2] == 1) break;
-      ++pos;
-    }
+/** @brief 按有理数把输入媒体时间重标定到编码时基刻度（1/fps）；无效返回 -1 */
+std::int64_t rescaleToEncoderTicks(const MediaTime& time, int fps) {
+  if (time.num <= 0 || time.den <= 0 || fps <= 0) return -1;
+  const std::int64_t scale = static_cast<std::int64_t>(time.num) * static_cast<std::int64_t>(fps);
+#if defined(__SIZEOF_INT128__)
+  const __int128 numerator = static_cast<__int128>(time.pts) * static_cast<__int128>(scale);
+  const __int128 denominator = static_cast<__int128>(time.den);
+  const __int128 rounded =
+      numerator >= 0 ? (numerator + denominator / 2) / denominator
+                     : -((-numerator + denominator / 2) / denominator);
+  if (rounded > static_cast<__int128>(std::numeric_limits<std::int64_t>::max()) ||
+      rounded < static_cast<__int128>(std::numeric_limits<std::int64_t>::min())) {
+    return -1;
   }
+  return static_cast<std::int64_t>(rounded);
+#else
+  const long double seconds = static_cast<long double>(time.pts) *
+                              static_cast<long double>(time.num) /
+                              static_cast<long double>(time.den);
+  return static_cast<std::int64_t>(std::llround(seconds * static_cast<long double>(fps)));
+#endif
 }
 
 }  // namespace
@@ -78,11 +63,15 @@ class FfmpegH264Encoder::Impl {
     draining_ = false;
     drained_ = false;
     pending_.clear();
+    assembler_.reset();
     frameCounter_ = 0;
 
     if (params_.fps <= 0 || params_.srcWidth <= 0 || params_.srcHeight <= 0 ||
         (params_.srcWidth % 2) != 0 || (params_.srcHeight % 2) != 0) {
       return makeError(ErrorCode::InvalidArgument, "encoder parameters are invalid");
+    }
+    if (params_.maxAccessUnitBytes == 0) {
+      return makeError(ErrorCode::InvalidArgument, "encoder maxAccessUnitBytes must be positive");
     }
 
     codec_ = avcodec_find_encoder(AV_CODEC_ID_H264);
@@ -143,12 +132,13 @@ class FfmpegH264Encoder::Impl {
       return makeError(ErrorCode::CodecInitFailed, "Could not allocate packet");
     }
 
+    assembler_ = std::make_unique<detail::H264AuAssembler>(params_.maxAccessUnitBytes);
     log::info("FfmpegH264Encoder opened");
     return ok();
   }
 
   Result<void> encode(const VideoFrameView& input, const EmitAu& emit) {
-    if (!ctx_) {
+    if (!ctx_ || !assembler_) {
       return makeError(ErrorCode::EncodeFailed, "encoder not initialized");
     }
     if (draining_ || drained_) {
@@ -160,7 +150,8 @@ class FfmpegH264Encoder::Impl {
     auto vr = copyAndValidateInput(input);
     if (!vr) return vr.error();
 
-    frame_->pts = encodePts(input.time);
+    const std::int64_t framePts = encodePts(input.time);
+    frame_->pts = framePts;
     if (keyFrameRequested_.exchange(false, std::memory_order_acq_rel)) {
       frame_->pict_type = AV_PICTURE_TYPE_I;
       frame_->key_frame = 1;
@@ -169,30 +160,37 @@ class FfmpegH264Encoder::Impl {
       frame_->key_frame = 0;
     }
 
-    // 内部 EAGAIN 处理：先取尽已产生输出，再重送当前输入
+    // 内部 EAGAIN 处理：先取尽已产生输出，再重送当前输入；
+    // 重送期间必须保留 pict_type/key_frame，否则强制关键帧提示会在重试时丢失
     int ret = avcodec_send_frame(ctx_, frame_);
-    frame_->pict_type = AV_PICTURE_TYPE_NONE;
-    frame_->key_frame = 0;
     while (ret == AVERROR(EAGAIN)) {
       auto rr = receiveAvailable(emit);
-      if (!rr) return rr.error();
+      if (!rr) {
+        frame_->pict_type = AV_PICTURE_TYPE_NONE;
+        frame_->key_frame = 0;
+        return rr.error();
+      }
       if (rr.value() == 0) {
+        frame_->pict_type = AV_PICTURE_TYPE_NONE;
+        frame_->key_frame = 0;
         return makeError(ErrorCode::EncodeFailed, "encoder rejected input without producing output");
       }
       ret = avcodec_send_frame(ctx_, frame_);
     }
+    frame_->pict_type = AV_PICTURE_TYPE_NONE;
+    frame_->key_frame = 0;
     if (ret < 0) {
       return makeError(ErrorCode::EncodeFailed, "Error sending frame for encoding");
     }
 
-    pending_.push_back(PendingFrame{input.time, input.captureSequence});
+    pending_.emplace(framePts, PendingFrame{input.captureSequence});
     auto rr = receiveAvailable(emit);
     if (!rr) return rr.error();
     return ok();
   }
 
   Result<void> drain(const EmitAu& emit) {
-    if (!ctx_) {
+    if (!ctx_ || !assembler_) {
       return makeError(ErrorCode::EncodeFailed, "encoder not initialized");
     }
     if (!emit) {
@@ -218,8 +216,15 @@ class FfmpegH264Encoder::Impl {
       if (!rr) return rr.error();
       if (rr.value() == 0) break;  // 无更多输出
     }
+
+    auto fr = flushAssembled(emit);
+    if (!fr) return fr;
+    if (!pending_.empty()) {
+      return makeError(ErrorCode::EncodeFailed,
+                       "encoder reached EOF with " + std::to_string(pending_.size()) +
+                           " pending frame(s)");
+    }
     drained_ = true;
-    pending_.clear();
     return ok();
   }
 
@@ -230,6 +235,8 @@ class FfmpegH264Encoder::Impl {
     draining_ = false;
     drained_ = false;
     pending_.clear();
+    assembler_.reset();
+    frameCounter_ = 0;
     auto r = init(params_);
     if (r) log::info("FfmpegH264Encoder reset");
     return r;
@@ -237,7 +244,6 @@ class FfmpegH264Encoder::Impl {
 
  private:
   struct PendingFrame {
-    MediaTime time{};
     std::uint64_t captureSequence = 0;
   };
 
@@ -280,21 +286,55 @@ class FfmpegH264Encoder::Impl {
     return ok();
   }
 
-  int64_t encodePts(const MediaTime& time) {
-    if (time.pts >= 0 && time.num > 0 && time.den > 0) {
-      const long double seconds =
-          static_cast<long double>(time.pts) * static_cast<long double>(time.num) / static_cast<long double>(time.den);
-      return static_cast<int64_t>(std::llround(seconds * static_cast<long double>(params_.fps)));
+  std::int64_t encodePts(const MediaTime& time) {
+    std::int64_t pts = rescaleToEncoderTicks(time, params_.fps);
+    if (pts < 0) pts = frameCounter_;
+    // 同一编码周期内保证 PTS 唯一，避免覆盖尚未取出输出的输入帧映射
+    while (pending_.find(pts) != pending_.end()) {
+      pts = ++frameCounter_;
     }
-    return frameCounter_++;
+    if (pts >= frameCounter_) frameCounter_ = pts + 1;
+    return pts;
+  }
+
+  /** @brief 把组装完成的 AU 关联回输入帧并交给 emit（不带容器 key 标志兜底） */
+  Result<void> emitAssembled(detail::H264AccessUnit&& hau, const EmitAu& emit) {
+    auto it = pending_.find(hau.pts);
+    if (it == pending_.end()) {
+      return makeError(ErrorCode::UnsupportedFormat,
+                       "encoded access unit PTS " + std::to_string(hau.pts) +
+                           " has no matching input frame");
+    }
+    const PendingFrame meta = it->second;
+    pending_.erase(it);
+
+    AccessUnit au;
+    au.annexB = std::move(hau.annexB);
+    au.time = MediaTime{hau.pts, 1, params_.fps};
+    au.captureSequence = meta.captureSequence;
+    if (hau.hasDts) au.dts = hau.dts;
+    const detail::H264NalSummary summary = detail::scanH264Nals(
+        au.annexB.data(), au.annexB.size(), params_.srcWidth, params_.srcHeight);
+    au.idr = summary.idr;  // 仅依据实际码流（NAL 单元类型 5），普通 I 帧不得视为 IDR
+    au.selfContained = summary.selfContained;
+
+    return emit(std::move(au));
+  }
+
+  Result<void> flushAssembled(const EmitAu& emit) {
+    if (!assembler_) return ok();
+    auto fn = [this, &emit](detail::H264AccessUnit&& hau) { return emitAssembled(std::move(hau), emit); };
+    auto fr = assembler_->flush(fn);
+    if (!fr) return fr.error();
+    return ok();
   }
 
   /**
    * @brief 接收当前全部可用输出包（遇到 EAGAIN 或 EOF 返回）
-   * @return 本次输出并成功经 emit 交付的 AU 数
+   * @return 本次实际取出的编码包数（组装器可能暂存尾 AU，故不等同于已交付 AU 数）
    */
   Result<int> receiveAvailable(const EmitAu& emit) {
-    int emitted = 0;
+    int received = 0;
     while (true) {
       av_packet_unref(packet_);
       const int ret = avcodec_receive_packet(ctx_, packet_);
@@ -307,29 +347,18 @@ class FfmpegH264Encoder::Impl {
         return makeError(ErrorCode::EncodeFailed, "Error during encoding");
       }
 
-      PendingFrame meta;
-      if (!pending_.empty()) {
-        meta = pending_.front();
-        pending_.pop_front();
-      }
-      AccessUnit au;
-      au.annexB.assign(packet_->data, packet_->data + packet_->size);
-      au.time = meta.time;
-      au.captureSequence = meta.captureSequence;
-      if (packet_->dts != AV_NOPTS_VALUE) au.dts = packet_->dts;
-      NalSummary summary;
-      scanNals(au.annexB.data(), au.annexB.size(), &summary);
-      au.idr = summary.idr;
-      au.selfContained = summary.selfContained;
-      const bool keyPacket = (packet_->flags & AV_PKT_FLAG_KEY) != 0;
-      if (keyPacket && !au.idr) au.idr = true;  // 保底：容器标记为关键帧
+      const bool hasPts = packet_->pts != AV_NOPTS_VALUE;
+      const bool hasDts = packet_->dts != AV_NOPTS_VALUE;
+      const auto emitFn = [this, &emit](detail::H264AccessUnit&& hau) {
+        return emitAssembled(std::move(hau), emit);
+      };
+      auto pr = assembler_->pushPacket(packet_->data, static_cast<std::size_t>(packet_->size), hasPts,
+                                       packet_->pts, hasDts, packet_->dts, emitFn);
       av_packet_unref(packet_);
-
-      auto r = emit(std::move(au));
-      if (!r) return r.error();
-      ++emitted;
+      if (!pr) return pr.error();
+      ++received;
     }
-    return emitted;
+    return received;
   }
 
   EncoderParams params_;
@@ -342,7 +371,8 @@ class FfmpegH264Encoder::Impl {
   int64_t frameCounter_ = 0;
   bool draining_ = false;
   bool drained_ = false;
-  std::deque<PendingFrame> pending_;
+  std::map<std::int64_t, PendingFrame> pending_;
+  std::unique_ptr<detail::H264AuAssembler> assembler_;
   std::atomic<bool> keyFrameRequested_{false};
 };
 

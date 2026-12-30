@@ -76,10 +76,12 @@ enum class StopMode {
  * @brief 运行统计快照（原子加载，不保证跨字段严格同一瞬间）
  */
 struct PipelineStats {
-  std::uint64_t captured = 0;          /**< 采集成功帧数 */
+  std::uint64_t captured = 0;          /**< 采集成功且入队的帧数 */
   std::uint64_t droppedRaw = 0;        /**< 原始队列 DropOldest 实际淘汰帧数 */
-  std::uint64_t encoded = 0;           /**< 已交付的完整编码 AU 数 */
-  std::uint64_t droppedAu = 0;         /**< 输出侧丢弃的 AU 数（队列淘汰/降级/恢复过滤） */
+  std::uint64_t droppedConvert = 0;    /**< 转换器暂时失败（如池空）丢弃的帧数 */
+  std::uint64_t overlayFailures = 0;   /**< 叠加失败并丢弃的帧数 */
+  std::uint64_t encoded = 0;           /**< 成功交付的完整编码 AU 数 */
+  std::uint64_t droppedAu = 0;         /**< 丢弃的输出项数（队列淘汰/验证过滤/降级/重连清理/直通丢帧） */
   std::uint64_t sentPackets = 0;       /**< 成功写出的包/数据块数 */
   std::uint64_t sentBytes = 0;         /**< 成功写出的字节数 */
   std::uint64_t sourceRecoveries = 0;  /**< 源恢复验证成功次数 */
@@ -116,6 +118,7 @@ struct PipelineConfig {
   Duration drainBudget{2000};                            /**< 默认优雅排空预算 */
   Duration recoveryVerifyTimeout{1000};                  /**< 恢复验证期截止时间 */
   Duration transportTimeout{1000};                       /**< 单次网络发送/重连截止时间 */
+  std::size_t maxAccessUnitBytes = 8 * 1024 * 1024;      /**< 单个编码访问单元字节上限（限制输出队列内存上界） */
   bool debug = false;
 
   // --- 错误恢复策略（Recoverable 错误的重试预算与退避） ---
@@ -176,6 +179,8 @@ class Pipeline {
   };
 
   void captureLoop(const StopToken& st);
+  void processLoop(const StopToken& st);
+  void outputLoop(const StopToken& st);
 
   void fault(PipelineStage stage, const Error& err) noexcept;
   void emitEvent(PipelineEventType type, PipelineStage stage, const Error& err, int attempt = 0) noexcept;
@@ -184,7 +189,6 @@ class Pipeline {
 
   void cancelAll() noexcept;
   void stopCapture() noexcept;
-  void finishReclaim();
 
   PipelineComponents comps_;
   PipelineConfig config_;
@@ -196,11 +200,17 @@ class Pipeline {
   StoppableThread processThread_;
   StoppableThread outputThread_;
 
+  // 稳定取消源：独立于可移动的线程句柄，供 requestStop() 从任意线程安全请求
+  StopSource captureCancel_;  /**< 仅停止采集（Drain）或全部中止 */
+  StopSource workerCancel_;   /**< 中止处理与输出 */
+
   StateMachine<PipelineState> fsm_;
 
   std::shared_ptr<detail::StartupGate> gate_;
+  std::mutex lifecycleMutex_;                /**< 串行化 start/stop；requestStop 不取此锁 */
   ThreadLauncher threadLauncher_;            /**< 默认为空（StoppableThread）；测试可注入失败 */
   std::atomic<bool> abortRequested_{false};  /**< requestStop/Abort 请求 */
+  std::atomic<bool> drainRequested_{false};  /**< 已进入 Drain：输出侧不得开启新的无限恢复周期 */
   std::atomic<bool> faulted_{false};         /**< 是否已进入 Faulted */
   bool sourceStarted_ = false;               /**< 源已成功启动（只停止一次） */
   bool threadsStarted_ = false;              /**< 三个工作线程均已创建（用于完成标志等待） */
@@ -218,6 +228,7 @@ class Pipeline {
   // 统计计数（原子，供 stats() 并发读取）
   std::atomic<std::uint64_t> captured_{0};
   std::atomic<std::uint64_t> droppedRaw_{0};
+  std::atomic<std::uint64_t> droppedOutputQueue_{0}; /**< 输出队列 DropOldest 实际淘汰项数 */
   std::atomic<std::uint64_t> sourceRecoveries_{0};
 };
 

@@ -99,6 +99,21 @@ class V4l2Source::Impl {
     }
   }
 
+  Impl(const SourceParams& params, std::size_t frameCount) : params_(params), frameCount_(frameCount) {
+    if (frameCount_ == 0) {
+      throw InitError{ErrorCode::InvalidArgument, "source frame pool count must be positive"};
+    }
+    if (params_.frameRate <= 0) {
+      throw InitError{ErrorCode::InvalidArgument, "frameRate must be positive"};
+    }
+    try {
+      openAndInit();
+    } catch (...) {
+      releaseDevice();
+      throw;
+    }
+  }
+
   ~Impl() {
     releaseDevice();
     log::info("V4l2Source closed");
@@ -173,18 +188,7 @@ class V4l2Source::Impl {
       break;  // POLLIN / POLLHUP：交给 DQBUF 返回真实错误
     }
 
-    struct v4l2_buffer buf{};
-    buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    buf.memory = V4L2_MEMORY_MMAP;
-    if (xioctl(fd_, VIDIOC_DQBUF, &buf) == -1) {
-      if (errno == EAGAIN) return makeError(ErrorCode::Timeout, "no frame");
-      return makeError(ErrorCode::DeviceError, std::string("VIDIOC_DQBUF failed: ") + std::strerror(errno));
-    }
-    if (buf.index >= buffers_.size()) {
-      return makeError(ErrorCode::DeviceError, "V4L2 buffer index out of range: " + std::to_string(buf.index));
-    }
-    BufferGuard guard{fd_, buf};
-
+    // 先从帧池取得输出帧（有界等待）再 DQBUF：不得持有驱动缓冲区等待下游
     const auto now = std::chrono::steady_clock::now();
     Duration acquireTimeout{1};
     if (now < deadline) {
@@ -193,7 +197,19 @@ class V4l2Source::Impl {
     }
     FramePtr frame = pool_->acquireFor(acquireTimeout);
     if (!frame) {
-      return makeError(ErrorCode::OutOfBuffers, "frame pool exhausted");  // guard 归还内核缓冲
+      return makeError(ErrorCode::OutOfBuffers, "frame pool exhausted");
+    }
+
+    struct v4l2_buffer buf{};
+    buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    buf.memory = V4L2_MEMORY_MMAP;
+    if (xioctl(fd_, VIDIOC_DQBUF, &buf) == -1) {
+      if (errno == EAGAIN) return makeError(ErrorCode::Timeout, "no frame");
+      return makeError(ErrorCode::DeviceError, std::string("VIDIOC_DQBUF failed: ") + std::strerror(errno));
+    }
+    BufferGuard guard{fd_, buf};
+    if (buf.index >= buffers_.size()) {
+      return makeError(ErrorCode::DeviceError, "V4L2 buffer index out of range: " + std::to_string(buf.index));
     }
 
     if (!fillFrame(*frame, buffers_[buf.index])) {
@@ -253,6 +269,8 @@ class V4l2Source::Impl {
 
   FrameFormat format() const { return actualFormat_; }
 
+  std::shared_ptr<FramePool> framePool() const { return pool_; }
+
   std::optional<ControlRange> queryControl(uint32_t controlId) const {
     struct v4l2_queryctrl qctrl{};
     qctrl.id = controlId;
@@ -286,6 +304,31 @@ class V4l2Source::Impl {
   }
 
  private:
+  /** @brief 按实际格式/行跨距与驱动 sizeimage 计算单帧所需容量上界 */
+  static std::size_t requiredFrameCapacity(const FrameFormat& fmt, int imageSize, int bytesPerLine) {
+    std::size_t capacity = imageSize > 0 ? static_cast<std::size_t>(imageSize) : 0;
+    const std::size_t width = static_cast<std::size_t>(fmt.width);
+    const std::size_t height = static_cast<std::size_t>(fmt.height);
+    if (width == 0 || height == 0) return 0;
+    if (fmt.pixelFormat == PixelFormat::YUV420) {
+      const std::size_t yStride = bytesPerLine > 0 ? static_cast<std::size_t>(bytesPerLine) : width;
+      if (yStride < width || (yStride % 2) != 0 || (height % 2) != 0) return 0;
+      const std::size_t chromaStride = yStride / 2;
+      const std::size_t yBytes = (height - 1) * yStride + width;
+      const std::size_t cBytes = (height / 2 - 1) * chromaStride + width / 2;
+      const std::size_t layoutBytes = yBytes + 2 * cBytes;
+      if (layoutBytes > capacity) capacity = layoutBytes;
+    } else {
+      const std::size_t rowBytes = planeRowBytes(fmt.pixelFormat, fmt.width, 0);
+      if (rowBytes == 0) return 0;
+      const std::size_t stride = bytesPerLine > 0 ? static_cast<std::size_t>(bytesPerLine) : rowBytes;
+      if (stride < rowBytes) return 0;
+      const std::size_t layoutBytes = (height - 1) * stride + rowBytes;
+      if (layoutBytes > capacity) capacity = layoutBytes;
+    }
+    return capacity;
+  }
+
   void openAndInit() {
     struct stat st;
     if (stat(params_.deviceName.c_str(), &st) == -1) {
@@ -306,10 +349,24 @@ class V4l2Source::Impl {
     initDevice();
     log::info("V4l2Source initialized");
 
+    if (!pool_) {
+      // 内部创建：按协商得到的实际格式、行跨距与 sizeimage 计算容量
+      const std::size_t capacity = requiredFrameCapacity(actualFormat_, imageSize_, bytesPerLine_);
+      if (capacity == 0) {
+        throw InitError{ErrorCode::UnsupportedFormat, "device returned unsupported frame layout"};
+      }
+      pool_ = FramePool::create(capacity, frameCount_);
+    }
     if (pool_->capacityBytes() < static_cast<size_t>(imageSize_)) {
       throw InitError{ErrorCode::InvalidArgument,
                       "FramePool capacity (" + std::to_string(pool_->capacityBytes()) +
                           ") < V4L2 sizeimage (" + std::to_string(imageSize_) + ")"};
+    }
+    const std::size_t layoutCapacity = requiredFrameCapacity(actualFormat_, imageSize_, bytesPerLine_);
+    if (layoutCapacity == 0 || pool_->capacityBytes() < layoutCapacity) {
+      throw InitError{ErrorCode::InvalidArgument,
+                      "FramePool capacity (" + std::to_string(pool_->capacityBytes()) +
+                          ") < negotiated frame layout (" + std::to_string(layoutCapacity) + ")"};
     }
   }
 
@@ -513,6 +570,7 @@ class V4l2Source::Impl {
 
   SourceParams params_;
   std::shared_ptr<FramePool> pool_;
+  std::size_t frameCount_ = 0;
   int fd_ = -1;
   int imageSize_ = 0;
   int bytesPerLine_ = 0;
@@ -539,6 +597,19 @@ Result<std::unique_ptr<V4l2Source>> V4l2Source::create(const SourceParams& param
   }
 }
 
+Result<std::unique_ptr<V4l2Source>> V4l2Source::create(const SourceParams& params, std::size_t frameCount) {
+  try {
+    auto impl = std::make_unique<Impl>(params, frameCount);
+    return std::unique_ptr<V4l2Source>(new V4l2Source(std::move(impl)));
+  } catch (const InitError& e) {
+    return makeError(e.code, e.detail);
+  } catch (const std::exception& e) {
+    return makeError(ErrorCode::DeviceError, std::string("V4l2Source init failed: ") + e.what());
+  } catch (...) {
+    return makeError(ErrorCode::DeviceError, "V4l2Source init failed: unknown exception");
+  }
+}
+
 Result<void> V4l2Source::start() { return impl_->start(); }
 
 Result<void> V4l2Source::stop() { return impl_->stop(); }
@@ -550,6 +621,8 @@ Result<void> V4l2Source::reset(Deadline deadline) { return impl_->reset(deadline
 void V4l2Source::cancel() noexcept { impl_->cancel(); }
 
 FrameFormat V4l2Source::format() const { return impl_->format(); }
+
+std::shared_ptr<FramePool> V4l2Source::framePool() const { return impl_->framePool(); }
 
 std::optional<ControlRange> V4l2Source::range(CameraControlId id) const {
   return impl_->queryControl(toV4L2ControlId(id));

@@ -29,14 +29,28 @@ function(add_core_test name)
     gtest_discover_tests(${name})
 endfunction()
 
-add_ct_test(test_rtp_packetizer)
-add_ct_test(test_bitmap_overlay)
-add_ct_test(test_pipeline)
-add_ct_test(test_factory_validation)
-# 配置校验测试需要内部校验头文件
-target_include_directories(test_factory_validation PRIVATE ${CMAKE_SOURCE_DIR}/src)
+# 集成测试：链接完整库（含基础设施实现 + FFmpeg）。fakes 头位于 tests/ 下。
+# 缺少 FFmpeg 时只构建下方核心原语测试。
+if(TARGET camera_toolkit)
+    add_ct_test(test_rtp_packetizer)
+    add_ct_test(test_bitmap_overlay)
+    add_ct_test(test_pipeline)
+    add_ct_test(test_factory_validation)
+    # 配置校验测试需要内部校验头文件
+    target_include_directories(test_factory_validation PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    # Pipeline 测试直接验证内部 StreamOutput 的重连/旧数据清理语义
+    target_include_directories(test_pipeline PRIVATE ${CMAKE_SOURCE_DIR}/src)
+endif()
 add_core_test(test_file_sink)
 
 add_core_test(test_bounded_queue)
 add_core_test(test_frame_pool)
 add_core_test(test_retry)
+
+# 内部 Annex B NAL 解析器（header-only，不依赖 FFmpeg）
+add_core_test(test_h264_nal)
+target_include_directories(test_h264_nal PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+# 内部 H.264 AU 组装器（header-only，不依赖 FFmpeg）
+add_core_test(test_au_assembler)
+target_include_directories(test_au_assembler PRIVATE ${CMAKE_SOURCE_DIR}/src)

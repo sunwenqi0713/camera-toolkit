@@ -115,6 +115,11 @@ TEST(FactoryValidationTest, RejectsZeroQueueDepth) {
     spec.pipeline.encodedQueueDepth = 0;
     expectInvalid(spec, "encodedQueueDepth");
   }
+  {
+    auto spec = validEncodeSpec();
+    spec.pipeline.maxAccessUnitBytes = 0;
+    expectInvalid(spec, "maxAccessUnitBytes");
+  }
 }
 
 TEST(FactoryValidationTest, RejectsInvalidDimensionsAndFormat) {

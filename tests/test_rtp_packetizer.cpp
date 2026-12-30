@@ -121,8 +121,8 @@ TEST(RtpPacketizerTest, LargeNaluFragmentedFuA) {
     EXPECT_LE(packets[i].data.size(), 12u + 2u + 100u);
     const uint8_t fuInd = packets[i].data[12];
     const uint8_t fuHdr = packets[i].data[13];
-    EXPECT_EQ(fuInd & 0x1F, 28u);
-    EXPECT_EQ((fuHdr & 0x1F), 5u);
+    EXPECT_EQ(static_cast<unsigned>(fuInd & 0x1F), 28u);
+    EXPECT_EQ(static_cast<unsigned>(fuHdr & 0x1F), 5u);
     EXPECT_EQ((fuHdr & 0x80) != 0, i == 0);
     EXPECT_EQ((fuHdr & 0x40) != 0, i + 1 == packets.size());
     EXPECT_EQ(packets[i].marker, i + 1 == packets.size());
@@ -202,8 +202,8 @@ TEST(RtpPacketizerTest, AccessUnitSharesTimestampAndOnlyLastPacketHasMarker) {
   for (size_t i = 2; i < packets.size(); ++i) {
     const uint8_t fuInd = packets[i].data[12];
     const uint8_t fuHdr = packets[i].data[13];
-    EXPECT_EQ(fuInd & 0x1F, 28u);
-    EXPECT_EQ(fuHdr & 0x1F, 5u);
+    EXPECT_EQ(static_cast<unsigned>(fuInd & 0x1F), 28u);
+    EXPECT_EQ(static_cast<unsigned>(fuHdr & 0x1F), 5u);
     EXPECT_EQ((fuHdr & 0x80) != 0, i == 2u);
     EXPECT_EQ((fuHdr & 0x40) != 0, i == 4u);
   }

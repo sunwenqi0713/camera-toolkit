@@ -35,8 +35,20 @@ class NullSink : public IByteSink {
  */
 class FileSink : public IByteSink {
  public:
-  static Result<std::shared_ptr<FileSink>> create(const std::string& path) {
-    auto ofs = std::make_unique<std::ofstream>(path, std::ios::binary | std::ios::trunc);
+  /**
+   * @brief 创建/打开输出文件
+   * @param overwrite 显式覆盖已有文件；false 时已存在文件返回 InvalidArgument 且不截断
+   */
+  static Result<std::shared_ptr<FileSink>> create(const std::string& path, bool overwrite = false) {
+    if (!overwrite) {
+      std::ifstream probe(path, std::ios::binary);
+      if (probe.good()) {
+        return makeError(ErrorCode::InvalidArgument,
+                         "output file already exists (set overwrite to replace): " + path);
+      }
+    }
+    const std::ios::openmode mode = std::ios::binary | (overwrite ? std::ios::trunc : std::ios::out);
+    auto ofs = std::make_unique<std::ofstream>(path, mode);
     if (!ofs->is_open()) {
       return makeError(ErrorCode::InvalidArgument, "cannot open output file: " + path);
     }

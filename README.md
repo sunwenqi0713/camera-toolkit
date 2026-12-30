@@ -275,7 +275,8 @@ camtool -d -s 3 -o output.h264
 | `-d` | 调试模式（显示进度） | OFF |
 | `-s N` | 处理阶段（位掩码，见上表） | 3 |
 | `-i DEV` | 视频设备路径 | /dev/video0 |
-| `-o FILE` | 输出文件 | - |
+| `-o FILE` | 输出文件（默认拒绝覆盖已存在文件） | - |
+| `-O` | 显式覆盖已有输出文件 | OFF |
 | `-a IP` | 服务器 IP 地址 | - |
 | `-p PORT` | 服务器端口 | - |
 | `-c N` | 采集像素格式 (0:YUYV, 1:YUV420) | 0 |
@@ -354,7 +355,7 @@ Result<std::unique_ptr<V4l2Source>>        V4l2Source::create(const SourceParams
 Result<std::unique_ptr<SwscaleConverter>>  SwscaleConverter::create(const ConverterParams&, std::shared_ptr<FramePool>);
 Result<std::unique_ptr<FfmpegH264Encoder>> FfmpegH264Encoder::create(const EncoderParams&);
 Result<std::unique_ptr<SocketTransport>>   SocketTransport::create(const TransportParams&);
-Result<std::shared_ptr<FileSink>>          FileSink::create(const std::string& path);
+Result<std::shared_ptr<FileSink>>          FileSink::create(const std::string& path, bool overwrite = false);
 
 // 普通构造（不会失败）
 RtpPacketizer(const PacketizerParams&);
@@ -407,7 +408,7 @@ if (!r) {
 `Error` 携带一个 `ErrorCode`（`Timeout` / `Again` / `DeviceNotFound` / `DeviceError` /
 `UnsupportedFormat` / `CodecInitFailed` / `EncodeFailed` / `ConvertFailed` / `BufferOverflow` /
 `OutOfBuffers` / `ConnectionFailed` / `SendFailed` / `WriteFailed` / `PacketizeFailed` /
-`InvalidArgument` / `InvalidState` / `Cancelled` 等）与人类可读的 `detail`，通过
+`AccessUnitTooLarge` / `InvalidArgument` / `InvalidState` / `Cancelled` 等）与人类可读的 `detail`，通过
 `error().message()` 组合输出。构造期失败经工厂 `create()` 以 `Result` 返回；不可恢复的编程错误仍可能抛异常。
 
 ### 错误恢复（自愈）
@@ -427,6 +428,8 @@ PipelineConfig cfg;
 cfg.sourceRetry    = {5,  std::chrono::milliseconds(200), std::chrono::milliseconds(3000), 2.0};
 cfg.encoderRetry   = {3,  std::chrono::milliseconds(50),  std::chrono::milliseconds(1000), 2.0};
 cfg.transportRetry = {-1, std::chrono::milliseconds(200), std::chrono::milliseconds(5000), 2.0};  // -1 = 无限重试
+cfg.recoveryVerifyTimeout = std::chrono::milliseconds(1000);  // 源/编码器/传输恢复验证期截止
+cfg.maxAccessUnitBytes = 8 * 1024 * 1024;                     // 单个编码 AU 字节上限（超限 Fatal）
 
 cfg.onEvent = [](const PipelineEvent& e) {  // 工作线程调用：须线程安全、不阻塞
     // e.type:  StageError / RecoveryAttempt / Recovered / RecoveryExhausted / Faulted
@@ -440,11 +443,17 @@ cfg.onEvent = [](const PipelineEvent& e) {  // 工作线程调用：须线程安
 - **采集**：设备错误后按退避重试 `source->reset(deadline)`（V4L2 完整重开设备，覆盖 USB 拔插）。
   reset 成功只进入验证期：首个布局合法且格式与协商一致的新帧才上报 `Recovered`；验证期失败继续消耗
   **同一预算**并复用退避计数，预算耗尽才 `Faulted`（reset 成功但持续取帧失败不会误报恢复）。
-- **编码**：`encode` 失败后 `encoder->reset()` 重建编码上下文并请求关键帧；验证期只交付包含匹配
-  SPS/PPS 的 IDR（`idr && selfContained`），其余 AU 丢弃并计入 `droppedAu`；验证超时同样消耗同一预算。
+- **编码**：适配器按输入 PTS 映射采集序号，按有理数重标定到编码时基并输出实际包 PTS/DTS；
+  按 Annex B NAL 边界组装完整 AU（支持参数集/分片跨包合并与单包多 AU 拆分），`idr` 仅依据实际
+  码流的 IDR NAL 判定（不使用容器关键帧标志兜底）。`encode` 失败后 `encoder->reset()` 重建编码上下文并
+  请求关键帧；验证期只交付包含匹配 SPS/PPS 的 IDR（`idr && selfContained`），其余 AU 丢弃并计入
+  `droppedAu`；验证超时同样消耗同一预算。单个 AU 超过 `maxAccessUnitBytes` 立即以
+  `AccessUnitTooLarge` 进入 `Faulted`，不进入输出队列。
 - **传输**：发送失败进入降级模式——继续消费队列但丢弃实时数据（不阻塞上游）。记录故障时最新采集序号
   作为水位，按退避节奏 `reconnect(deadline)`；重连成功通过原子标志请求关键帧，丢弃水位之前及非同步的
-  AU；发送完整新同步 AU 成功后才上报 `Recovered` 并累计 `transportRecoveries`。UDP 仅代表本地发送成功。
+  AU；发送完整新同步 AU 成功后才上报 `Recovered` 并累计 `transportRecoveries`。重连成功只进入验证期，
+  验证截止时间（`recoveryVerifyTimeout`）到期仍未等到同步 AU 时消耗同一预算重试，耗尽后以
+  `Timeout` Fault；Drain 期间不开启新的重连周期，降级未完成输出会返回错误。UDP 仅代表本地发送成功。
   默认无限重试：网络中断不终止流水线。
 - **停机**：`StopMode::Drain` 停止采集、排空队列与编码器尾帧并 `finish` 文件/收尾输出，预算耗尽转
   `Abort` 并返回 `Timeout`；`StopMode::Abort` 立即取消采集、队列、帧池、退避与网络等待。事件回调内只能调用
@@ -472,21 +481,22 @@ cfg.onEvent = [](const PipelineEvent& e) {  // 工作线程调用：须线程安
 | 时间 | 裸 `uint64_t pts` | `MediaTime{pts,num,den}` | 换算 RTP 90 kHz 时间戳不再依赖取包节奏 |
 | 转换器 | `convert(FrameView)` | `convert(const VideoFrameView&)`；`ConverterParams::pad` | 输出保留输入时间与采集序号 |
 | 编码器 | `encode(const FrameView&) → Result<EncodedFrame>`、`reconfigure()` | `encode(VideoFrameView, EmitAu)`、`drain(EmitAu)`、`reset()`、`requestKeyFrame()` | 同步 emit 零至多个 `AccessUnit`；先取尽输出再重送输入 |
-| 编码参数 | `EncoderParams` 仅输出尺寸 | `srcWidth/Height` + `encWidth/Height`、`repeatParameterSets` | 由最终转换计划推导 |
+| 编码参数 | `EncoderParams` 仅输出尺寸 | `srcWidth/Height` + `encWidth/Height`、`repeatParameterSets`、`maxAccessUnitBytes` | 由最终转换计划推导 |
 | 打包器 | `submit/next` + 时钟构造 | `packetize(const AccessUnit&, const EmitPacket&)`；`RtpPacketizer(const PacketizerParams&)` | 按完整 AU 处理；末 NAL 末包 marker；无时钟依赖 |
 | 传输 | `send(Packet)`、`reconnect()` | `send(Packet, Deadline)`、`reconnect(Deadline)`、`cancel()` | 带截止时间与取消；短写续传 |
 | 源 | `reset()` | `reset(Deadline)`、`cancel()`；`format()` 为协商后实际格式 | 取消可唤醒阻塞采集 |
-| 文件/汇聚 | 无返回值 `write` | `IByteSink::write/finish` 返回 `Result`；`FileSink::create(path)`；`NullSink` | `finish` 幂等，失败保留根因 |
+| 文件/汇聚 | 无返回值 `write` | `IByteSink::write/finish` 返回 `Result`；`FileSink::create(path, overwrite = false)`（默认拒绝覆盖已有文件）；`NullSink` | `finish` 幂等，失败保留根因 |
 | 工厂 | `PipelineSpec` 仅开关与默认尺寸 | `PipelineSpec::targetSize`（`optional<OutputSize>`）；静态校验前置 | 校验失败不分配帧池/不打开设备/不建文件 |
 | 流水线 | `stop()` 仅优雅停止 | `stop(StopMode, Duration)`、`requestStop()`、`stats()`、`lastError()` | 保留 `stop()` 兼容入口；新增统计与首错查询 |
 | 饱和输出 | 原始帧不可直通 | 无编码时 `OutputItem = FramePtr` 直接移交所有权 | 直通队列满时内存有界，引用全部释放后归还帧池 |
 
 ### 验证状态
 
-- **已完成（本地 Windows/MinGW GCC 13.1，可移植测试手工编译运行）**：8 个可移植测试共 78 个用例全部通过
-  （帧池/帧布局、有界队列、重试、文件 sink、RTP 打包、配置校验与计划推导、位图叠加、Pipeline 集成含
-  Drain/Abort/恢复/统计核对）。CMake 安装、导出与 `find_package` 脚本使用最小模拟工程验证：动态库消费者
-  无需 FFmpeg 即可配置链接运行，静态安装下仅用 `camera_toolkit::core` 可配置，静态完整库缺 FFmpeg 时给出提示。
+- **已完成（本地 Windows/MinGW GCC 13.1，可移植测试手工编译运行）**：10 个可移植测试共 105 个用例全部通过
+  （帧池/帧布局、有界队列、重试、文件 sink、RTP 打包、配置校验与计划推导、位图叠加、Annex B NAL 解析与
+  H.264 AU 组装、Pipeline 集成含 Drain/Abort/恢复验证截止/统计核对）。CMake 安装、导出与 `find_package`
+  脚本使用最小模拟工程验证：动态库消费者无需 FFmpeg 即可配置链接运行，静态安装下仅用
+  `camera_toolkit::core` 可配置，静态完整库缺 FFmpeg 时给出提示。
 - **待验证（需 Linux 主机 / 真实 FFmpeg / 板卡）**：
   - Linux 完整构建与全量测试（V4L2、SocketTransport、FFmpeg 实现）：`cmake -B build -DBUILD_TESTS=ON && cmake --build build -j && ctest --test-dir build --output-on-failure`
   - 真实 FFmpeg 环境编码尾帧计数与 RTP 重组解码

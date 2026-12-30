@@ -10,6 +10,7 @@
  */
 #pragma once
 
+#include <cstddef>
 #include <memory>
 #include <optional>
 
@@ -33,6 +34,16 @@ class V4l2Source : public IVideoSource, public ICameraControl {
    */
   static Result<std::unique_ptr<V4l2Source>> create(const SourceParams& params, std::shared_ptr<FramePool> pool);
 
+  /**
+   * @brief 工厂（内部按协商实际格式/stride 创建源帧池）
+   * @param params 采集参数
+   * @param frameCount 源帧池槽数
+   *
+   * 打开设备并完成格式协商后，按实际格式、行跨距与 sizeimage 计算单帧容量并创建帧池；
+   * 可通过 framePool() 取得该池用于停机关闭唤醒。
+   */
+  static Result<std::unique_ptr<V4l2Source>> create(const SourceParams& params, std::size_t frameCount);
+
   ~V4l2Source() override;
 
   Result<void> start() override;
@@ -50,6 +61,9 @@ class V4l2Source : public IVideoSource, public ICameraControl {
 
   /** @brief 唤醒阻塞中的 nextFrame/reset（幂等、线程安全，不关闭设备） */
   void cancel() noexcept override;
+
+  /** @brief 采集使用的源帧池（create(params, frameCount) 时为内部创建） */
+  std::shared_ptr<FramePool> framePool() const;
 
   std::optional<ControlRange> range(CameraControlId id) const override;
   Result<int> get(CameraControlId id) const override;

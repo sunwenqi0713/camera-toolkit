@@ -16,6 +16,7 @@
 #include <utility>
 
 #include "stoppable_thread.h"
+#include "time.h"
 
 namespace camera_toolkit {
 
@@ -88,6 +89,39 @@ class BoundedQueue {
     return item;
   }
 
+  /**
+   * @brief 带截止时间的出队（用于验证期等需要超时的等待）
+   * @return 元素；停止/取消/关闭且无元素或到达截止时间返回 nullopt
+   */
+  std::optional<T> popUntil(const StopToken& st, Deadline deadline) {
+    std::unique_lock<std::mutex> lk(mutex_);
+    notEmpty_.wait_until(lk, deadline, [&] {
+      return cancelled_ || closed_ || st.stop_requested() || !queue_.empty();
+    });
+    if (cancelled_ || st.stop_requested()) return std::nullopt;
+    if (queue_.empty()) return std::nullopt;
+    T item = std::move(queue_.front());
+    queue_.pop_front();
+    lk.unlock();
+    notFull_.notify_one();
+    return item;
+  }
+
+  /**
+   * @brief 非阻塞出队：队列为空时立即返回 nullopt
+   *
+   * 供输出侧在重连等场景下清空已排队的旧数据，避免阻塞消费者。
+   */
+  std::optional<T> tryPop() {
+    std::unique_lock<std::mutex> lk(mutex_);
+    if (queue_.empty()) return std::nullopt;
+    T item = std::move(queue_.front());
+    queue_.pop_front();
+    lk.unlock();
+    notFull_.notify_one();
+    return item;
+  }
+
   /** @brief 关闭队列：唤醒所有等待者；消费者仍可取尽剩余元素 */
   void close() {
     {
@@ -121,6 +155,11 @@ class BoundedQueue {
   bool cancelled() const {
     std::lock_guard<std::mutex> lk(mutex_);
     return cancelled_;
+  }
+  /** @brief 写入端已关闭（正常排空或取消） */
+  bool closed() const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return closed_ || cancelled_;
   }
 
  private:

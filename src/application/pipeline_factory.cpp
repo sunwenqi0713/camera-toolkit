@@ -25,15 +25,6 @@
 
 namespace camera_toolkit {
 
-namespace {
-
-/** @brief 源帧内存上界：w*h*4 可覆盖 YUYV/RGB24 及常见对齐填充 */
-size_t sourceFrameBytes(const SourceParams& p) {
-  return static_cast<size_t>(p.width) * static_cast<size_t>(p.height) * 4;
-}
-
-}  // namespace
-
 Result<std::unique_ptr<Pipeline>> buildStandardPipeline(const PipelineSpec& config) {
   // 第一层：先做无副作用的静态校验：非法配置不得创建帧池、打开设备/网络/文件或截断已有文件
   if (auto valid = detail::validateStandardSpec(config); !valid) {
@@ -48,14 +39,13 @@ Result<std::unique_ptr<Pipeline>> buildStandardPipeline(const PipelineSpec& conf
   const bool directFrameOutput = !config.enableEncode;
 
   // --- 采集源 + 源帧池 ---
-  // 直通模式下输出队列持有帧所有权，池容量必须容纳队列中驻留的帧，保证内存有界
+  // 直通模式下输出队列持有帧所有权，池槽数必须容纳队列中驻留的帧，保证内存有界。
+  // 单帧容量由 V4l2Source 在设备协商后按实际格式、stride 与 sizeimage 创建，避免过度分配。
   const std::size_t srcCount = rawDepth + 3 + (directFrameOutput ? outDepth : 0);
-  auto srcPool = FramePool::create(sourceFrameBytes(config.source), srcCount);
-  comps.pools.push_back(srcPool);
-
-  auto srcRes = V4l2Source::create(config.source, srcPool);
+  auto srcRes = V4l2Source::create(config.source, srcCount);
   if (!srcRes) return srcRes.error();
   comps.source = std::move(srcRes).value();
+  comps.pools.push_back(static_cast<V4l2Source*>(comps.source.get())->framePool());
 
   // 第二层：按设备实际协商格式推导计划（转换/叠加/编码/打包/网络/池容量）
   const FrameFormat actualFormat = comps.source->format();
@@ -101,6 +91,7 @@ Result<std::unique_ptr<Pipeline>> buildStandardPipeline(const PipelineSpec& conf
     enc.srcHeight = plan.output.height;
     enc.encWidth = plan.output.width;
     enc.encHeight = plan.output.height;
+    enc.maxAccessUnitBytes = config.pipeline.maxAccessUnitBytes;
     auto encRes = FfmpegH264Encoder::create(enc);
     if (!encRes) return encRes.error();
     comps.encoder = std::move(encRes).value();
@@ -124,7 +115,7 @@ Result<std::unique_ptr<Pipeline>> buildStandardPipeline(const PipelineSpec& conf
 
   // --- 末级落地 sink（最后创建，避免前序失败时截断已有文件） ---
   if (!config.outputFile.empty()) {
-    auto sinkRes = FileSink::create(config.outputFile);
+    auto sinkRes = FileSink::create(config.outputFile, config.overwriteOutputFile);
     if (!sinkRes) return sinkRes.error();
     comps.sink = std::move(sinkRes).value();
   } else {

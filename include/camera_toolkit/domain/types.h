@@ -89,6 +89,7 @@ struct EncoderParams {
   int gop = 12;
   bool chromaInterleave = false;
   bool repeatParameterSets = true; /**< 每个 IDR 前输出匹配的 SPS/PPS */
+  std::size_t maxAccessUnitBytes = 8 * 1024 * 1024; /**< 单 AU 字节上限（适配器累积/输出时检查） */
 };
 
 struct PacketizerParams {

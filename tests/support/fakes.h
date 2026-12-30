@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -63,9 +64,12 @@ class FakeSource : public IVideoSource {
   }
 
   Result<FramePtr> nextFrame(Duration timeout) override {
+    frameCalls_.fetch_add(1);
     if (blockInNextFrame_) {
+      blockedInNextFrame_.store(true);
       std::unique_lock<std::mutex> lk(blockMutex_);
       blockCv_.wait(lk, [&] { return cancelled_.load(); });
+      blockedInNextFrame_.store(false);
       return makeError(ErrorCode::Cancelled, "cancelled");
     }
     if (cancelled_.load()) {
@@ -125,6 +129,8 @@ class FakeSource : public IVideoSource {
   FrameFormat format() const override { return format_; }
 
   int produced() const { return produced_.load(); }
+  int frameCalls() const { return frameCalls_.load(); }
+  bool isBlockedInNextFrame() const { return blockedInNextFrame_.load(); }
   int inFlightFrames() const { return static_cast<int>(pool_->count() - pool_->available()); }
   int resets() const { return resets_.load(); }
   int starts() const { return starts_.load(); }
@@ -155,6 +161,8 @@ class FakeSource : public IVideoSource {
   std::atomic<int> starts_{0};
   std::atomic<int> stops_{0};
   std::atomic<int> failStarts_{0};
+  std::atomic<int> frameCalls_{0};
+  std::atomic<bool> blockedInNextFrame_{false};
   std::atomic<int> injectedErrors_{0};
   std::atomic<int> failResets_{0};
   ErrorCode injectedCode_ = ErrorCode::DeviceError;
@@ -217,7 +225,7 @@ class FakeEncoder : public IVideoEncoder {
     bool idr = false;
     if (needIdr_.exchange(false)) {
       idr = true;
-    } else if (keyFrameRequested_.exchange(false)) {
+    } else if (keyFrameRequested_.exchange(false) && !ignoreKeyFrame_.load()) {
       idr = true;
     } else if (encodeCount_.load() == 1) {
       idr = true;
@@ -274,6 +282,10 @@ class FakeEncoder : public IVideoEncoder {
   void failResets(int n) { failResets_.store(n); }
   void failPersistentlyEncode(bool on) { persistentEncodeError_ = on; }
   void failDrain(bool on) { failDrain_ = on; }
+  /** @brief 忽略关键帧请求（模拟无法按请求产出 IDR 的后端） */
+  void setIgnoreKeyFrame(bool on) { ignoreKeyFrame_.store(on); }
+  /** @brief 在 AU 末尾追加填充字节（用于验证单 AU 大小上限） */
+  void setPaddingBytes(std::size_t n) { paddingBytes_.store(n); }
 
  private:
   struct Pending {
@@ -308,6 +320,8 @@ class FakeEncoder : public IVideoEncoder {
     } else {
       appendNal(0x41, 0x9A, 12); // 非 IDR 图像
     }
+    const std::size_t pad = paddingBytes_.load();
+    if (pad > 0) au.annexB.resize(au.annexB.size() + pad, 0xFF);
     emitted_.fetch_add(1);
     return emit(std::move(au));
   }
@@ -320,6 +334,8 @@ class FakeEncoder : public IVideoEncoder {
   std::atomic<int> failEncodes_{0};
   std::atomic<int> failResets_{0};
   std::atomic<bool> keyFrameRequested_{false};
+  std::atomic<bool> ignoreKeyFrame_{false};
+  std::atomic<std::size_t> paddingBytes_{0};
   std::atomic<bool> needIdr_{true};
   std::deque<Pending> pending_;
   int delayFrames_ = 0;

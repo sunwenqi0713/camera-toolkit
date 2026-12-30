@@ -38,6 +38,7 @@ enum class ErrorCode {
   Cancelled,          /**< 主动取消（不算故障） */
   WriteFailed,        /**< 文件/字节 sink 写入、刷新或关闭失败 */
   PacketizeFailed,    /**< RTP 打包/码流解析失败 */
+  AccessUnitTooLarge, /**< 单个编码访问单元超过配置上限 */
   Unknown             /**< 未分类错误 */
 };
 
@@ -64,6 +65,7 @@ inline const char* toString(ErrorCode code) {
     case ErrorCode::Cancelled: return "Cancelled";
     case ErrorCode::WriteFailed: return "WriteFailed";
     case ErrorCode::PacketizeFailed: return "PacketizeFailed";
+    case ErrorCode::AccessUnitTooLarge: return "AccessUnitTooLarge";
     case ErrorCode::Unknown: return "Unknown";
   }
   return "Unknown";
@@ -103,6 +105,7 @@ inline ErrorSeverity severityOf(ErrorCode code) {
     case ErrorCode::InvalidState:
     case ErrorCode::WriteFailed:
     case ErrorCode::PacketizeFailed:
+    case ErrorCode::AccessUnitTooLarge:
     case ErrorCode::Unknown:
       return ErrorSeverity::Fatal;
   }

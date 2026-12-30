@@ -49,6 +49,7 @@ void displayUsage() {
             << "    bit0(+1) convert, bit1(+2) encode, bit2(+4) packetize, bit3(+8) network\n"
             << "-i video device (\"/dev/video0\")\n"
             << "-o dump to file (no dump)\n"
+            << "-O overwrite existing output file\n"
             << "-a IP address of stream server\n"
             << "-p port of stream server\n"
             << "-c capture pixel format 0:YUYV, 1:YUV420 (YUYV)\n"
@@ -73,7 +74,7 @@ int main(int argc, char* argv[]) {
   PipelineSpec cfg;
   int stage = 0b0011;  // 默认：转换 + 编码
 
-  static const char* optString = "?vdi:o:a:p:w:h:r:f:t:g:s:c:";
+  static const char* optString = "?vdi:o:Oa:p:w:h:r:f:t:g:s:c:";
   int opt;
   try {
     while ((opt = getopt(argc, argv, optString)) != -1) {
@@ -84,6 +85,7 @@ int main(int argc, char* argv[]) {
         case 's': stage = parseIntArg('s', optarg); break;
         case 'i': cfg.source.deviceName = optarg; break;
         case 'o': cfg.outputFile = optarg; break;
+        case 'O': cfg.overwriteOutputFile = true; break;
         case 'a': cfg.transport.serverIP = optarg; break;
         case 'p': cfg.transport.serverPort = parseIntArg('p', optarg); break;
         case 'c':

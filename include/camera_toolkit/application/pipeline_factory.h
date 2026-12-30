@@ -38,6 +38,7 @@ struct PipelineSpec {
   bool enableOverlay = true;    /**< 叠加时间戳（有 YUV 帧时） */
 
   std::string outputFile;       /**< 落盘文件（为空则不落盘） */
+  bool overwriteOutputFile = false; /**< 显式覆盖已有输出文件；false 时拒绝已存在文件 */
 
   /** @brief 缩放目标尺寸；未指定时沿用采集协商后的实际尺寸（需要转换/编码才有效） */
   std::optional<OutputSize> targetSize;

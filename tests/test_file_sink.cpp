@@ -82,3 +82,39 @@ TEST(FileSinkTest, RejectsNullBufferAndInvalidPath) {
   ASSERT_FALSE(bad.has_value());
   EXPECT_EQ(bad.error().code, ErrorCode::InvalidArgument);
 }
+
+TEST(FileSinkTest, RefusesExistingFileWithoutOverwriteAndTruncatesWhenRequested) {
+  const std::string path = tempPath("sink_exists.h264");
+  {
+    std::ofstream ofs(path, std::ios::binary);
+    ofs << "old-content";
+  }
+
+  // 默认拒绝覆盖已存在文件，且不截断/不清空原内容
+  auto refused = FileSink::create(path);
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_EQ(refused.error().code, ErrorCode::InvalidArgument);
+  {
+    std::ifstream ifs(path, std::ios::binary);
+    std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    EXPECT_EQ(content, "old-content");
+  }
+
+  // 显式 overwrite=true 才允许覆盖并截断旧内容
+  auto replaced = FileSink::create(path, true);
+  ASSERT_TRUE(replaced.has_value());
+  auto sink = replaced.value();
+  const uint8_t data[] = {1, 2, 3};
+  ASSERT_TRUE(sink->write(data, sizeof(data)).has_value());
+  ASSERT_TRUE(sink->finish().has_value());
+  {
+    std::ifstream ifs(path, std::ios::binary);
+    std::vector<uint8_t> content((std::istreambuf_iterator<char>(ifs)),
+                                 std::istreambuf_iterator<char>());
+    std::vector<uint8_t> expected = {1, 2, 3};
+    EXPECT_EQ(content, expected);
+  }
+
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
+}

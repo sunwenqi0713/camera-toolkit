@@ -21,6 +21,7 @@
 #include "camera_toolkit/application/pipeline.h"
 #include "camera_toolkit/infra/file_sink.h"
 #include "camera_toolkit/infra/rtp_packetizer.h"
+#include "application/stream_output.h"
 #include "support/fakes.h"
 
 using namespace camera_toolkit;
@@ -270,6 +271,7 @@ TEST(PipelineTest, EncodesAndTransmitsEveryFrame) {
 
 TEST(PipelineTest, StopsCleanlyWhenNoFrames) {
   auto source = std::make_unique<test::FakeSource>(640, 480, 0);  // 立即 Timeout
+  auto* srcPtr = source.get();
   PipelineComponents comps;
   comps.clock = std::make_shared<test::FakeClock>();
   comps.source = std::move(source);
@@ -277,7 +279,7 @@ TEST(PipelineTest, StopsCleanlyWhenNoFrames) {
 
   Pipeline pipeline(std::move(comps), PipelineConfig{});
   ASSERT_TRUE(pipeline.start().has_value());
-  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  ASSERT_TRUE(waitFor([&] { return srcPtr->frameCalls() >= 2; }));
   pipeline.stop();
 
   EXPECT_EQ(pipeline.state(), PipelineState::Stopped);
@@ -661,8 +663,9 @@ TEST(PipelineDirectOutputTest, DirectFramesStayBoundedAndReturnToPool) {
   EXPECT_GE(srcPtr->produced(), 6);
   EXPECT_LE(pipeline.stats().rawDepth, 2u);
   const int producedAtSaturation = srcPtr->produced();
-  std::this_thread::sleep_for(std::chrono::milliseconds(60));
-  EXPECT_EQ(srcPtr->produced(), producedAtSaturation);  // 饱和后不再有新帧产出
+  // 饱和后观察窗口内不应再产出新帧（以等待谓词形式，避免固定 sleep 制造时序）
+  EXPECT_FALSE(waitFor([&] { return srcPtr->produced() > producedAtSaturation; }, 80));
+  EXPECT_EQ(srcPtr->produced(), producedAtSaturation);
   EXPECT_EQ(srcPtr->inFlightFrames(), 6);
 
   sinkPtr->open();
@@ -801,6 +804,7 @@ TEST(PipelineCancelTest, RequestStopFromEventCallbackDoesNotJoinOrFault) {
 
 TEST(PipelineCancelTest, AbortCancelsBlockedSourcePromptly) {
   auto source = std::make_unique<test::FakeSource>(64, 36, 100);
+  auto* srcPtr = source.get();
   source->blockInNextFrame(true);
   EventRecorder recorder;
   PipelineComponents comps;
@@ -811,7 +815,7 @@ TEST(PipelineCancelTest, AbortCancelsBlockedSourcePromptly) {
 
   Pipeline pipeline(std::move(comps), cfg);
   ASSERT_TRUE(pipeline.start().has_value());
-  std::this_thread::sleep_for(std::chrono::milliseconds(30));  // 采集线程阻塞在 nextFrame
+  ASSERT_TRUE(waitFor([&] { return srcPtr->isBlockedInNextFrame(); }));  // 采集线程已阻塞在 nextFrame
 
   const auto t0 = std::chrono::steady_clock::now();
   auto sr = pipeline.stop(StopMode::Abort, Duration{0});
@@ -922,7 +926,8 @@ TEST(PipelineRecoveryTest, TransportRecoveryDropsStaleIdrAndSendsFreshSyncAu) {
   auto transport = std::make_unique<test::FakeTransport>();
   auto* encPtr = encoder.get();
   auto* txPtr = transport.get();
-  // SPS(1) + PPS(1) + IDR 首片 FU-A(1) 发出后，第 4 次发送失败 → 首个 FU-A 已发出即断线
+  // NAL 长度不含起始码：SPS(7B)/PPS(5B) 单包发出；旧 IDR(15B) 拆为 2 个 FU-A 分片。
+  // 第 4 次 send（旧 IDR 第二个分片）失败 → 旧 IDR 首个 FU-A 已发出后断线。
   txPtr->failOnSendCall(4);
 
   PacketizerParams pp;
@@ -956,6 +961,8 @@ TEST(PipelineRecoveryTest, TransportRecoveryDropsStaleIdrAndSendsFreshSyncAu) {
   const auto packets = txPtr->packets();
   ASSERT_GE(packets.size(), 7u);  // 失败前 3 包 + 新同步 AU 至少 4 包（SPS/PPS/2×FU-A）
   // 失败前已发出 SPS、PPS 与旧 IDR 的首个 FU-A 分片
+  EXPECT_EQ(static_cast<unsigned>(packets[0][12] & 0x1F), 7u);   // SPS 单 NAL 包
+  EXPECT_EQ(static_cast<unsigned>(packets[1][12] & 0x1F), 8u);   // PPS 单 NAL 包
   EXPECT_EQ(static_cast<unsigned>(packets[2][12] & 0x1F), 28u);
   EXPECT_NE(static_cast<unsigned>(packets[2][13] & 0x80), 0u);
   EXPECT_EQ(static_cast<unsigned>(packets[2][13] & 0x40), 0u);
@@ -976,6 +983,469 @@ TEST(PipelineRecoveryTest, TransportRecoveryDropsStaleIdrAndSendsFreshSyncAu) {
     }
   }
   EXPECT_TRUE(sawFuA);
+}
+
+TEST(PipelineRecoveryTest, DirectOutputReconnectSuccessDoesNotResetSendFailureBudget) {
+  auto source = std::make_unique<test::FakeSource>(64, 36, 200, Duration{1});
+  auto transport = std::make_unique<test::FakeTransport>();
+  auto* txPtr = transport.get();
+  txPtr->failNextSends(100000);  // 每次 send 都失败，但 reconnect 总是成功
+  EventRecorder recorder;
+
+  PipelineComponents comps;
+  comps.source = std::move(source);
+  comps.transport = std::move(transport);
+  comps.sink = std::make_shared<NullSink>();
+  PipelineConfig cfg;
+  cfg.frameTimeout = Duration{20};
+  cfg.transportRetry = RetryPolicy{2, Duration{2}, Duration{5}, 2.0};
+  cfg.onEvent = recorder.callback();
+
+  Pipeline pipeline(std::move(comps), cfg);
+  ASSERT_TRUE(pipeline.start().has_value());
+  ASSERT_TRUE(waitFor([&] { return pipeline.state() == PipelineState::Faulted; }, 3000));
+  pipeline.stop();
+
+  // 重连成功不等于恢复：发送持续失败必须消耗同一预算，耗尽后只 fault 一次
+  EXPECT_EQ(txPtr->reconnects(), 2);
+  EXPECT_EQ(recorder.count(PipelineEventType::StageError), 1);
+  EXPECT_EQ(recorder.count(PipelineEventType::RecoveryExhausted), 1);
+  EXPECT_EQ(recorder.count(PipelineEventType::Faulted), 1);
+  EXPECT_EQ(pipeline.stats().transportRecoveries, 0u);
+  EXPECT_EQ(pipeline.stats().sentPackets, 0u);
+}
+
+TEST(PipelineRecoveryTest, EncodedOutputReconnectSuccessDoesNotResetSendFailureBudget) {
+  auto source = std::make_unique<test::FakeSource>(64, 36, 300, Duration{1});
+  auto encoder = std::make_unique<test::FakeEncoder>();
+  auto transport = std::make_unique<test::FakeTransport>();
+  auto* txPtr = transport.get();
+  txPtr->failNextSends(100000);
+  EventRecorder recorder;
+
+  PipelineComponents comps;
+  comps.source = std::move(source);
+  comps.encoder = std::move(encoder);
+  comps.transport = std::move(transport);
+  comps.sink = std::make_shared<NullSink>();
+  PipelineConfig cfg;
+  cfg.frameTimeout = Duration{20};
+  cfg.rawPolicy = OverflowPolicy::Block;
+  cfg.encodedPolicy = OverflowPolicy::Block;
+  cfg.transportRetry = RetryPolicy{2, Duration{2}, Duration{5}, 2.0};
+  cfg.onEvent = recorder.callback();
+
+  Pipeline pipeline(std::move(comps), cfg);
+  ASSERT_TRUE(pipeline.start().has_value());
+  ASSERT_TRUE(waitFor([&] { return pipeline.state() == PipelineState::Faulted; }, 3000));
+  pipeline.stop();
+
+  EXPECT_EQ(txPtr->reconnects(), 2);
+  EXPECT_EQ(recorder.count(PipelineEventType::StageError), 1);
+  EXPECT_EQ(recorder.count(PipelineEventType::RecoveryAttempt), 2);
+  EXPECT_EQ(recorder.count(PipelineEventType::RecoveryExhausted), 1);
+  EXPECT_EQ(recorder.count(PipelineEventType::Faulted), 1);
+  EXPECT_EQ(pipeline.stats().transportRecoveries, 0u);
+  EXPECT_EQ(pipeline.stats().sentPackets, 0u);
+}
+
+TEST(PipelineRecoveryTest, ReconnectDropsAllQueuedStaleSyncAusBeforeAcceptingFreshAu) {
+  BoundedQueue<OutputItem> queue(16, OverflowPolicy::Block);
+  StoppableThread tokenHolder([](const StopToken&) {});
+  const StopToken pushTok = tokenHolder.get_stop_token();
+
+  auto makeAu = [](std::uint64_t seq, bool idr) {
+    AccessUnit au;
+    au.time = MediaTime{static_cast<std::int64_t>(seq), 1, 30};
+    au.captureSequence = seq;
+    au.idr = idr;
+    au.selfContained = idr;
+    au.annexB = {0, 0, 0, 1, static_cast<std::uint8_t>(idr ? 0x65 : 0x41),
+                 static_cast<std::uint8_t>(seq & 0xFF)};
+    return au;
+  };
+  // seq=0 触发首次发送失败；seq=1 用于触发重连；seq=2/seq=4 为仍留在队列中的旧 IDR
+  ASSERT_TRUE(queue.push(OutputItem(makeAu(0, true)), pushTok));
+  ASSERT_TRUE(queue.push(OutputItem(makeAu(1, true)), pushTok));
+  ASSERT_TRUE(queue.push(OutputItem(makeAu(2, true)), pushTok));
+  ASSERT_TRUE(queue.push(OutputItem(makeAu(3, false)), pushTok));
+  ASSERT_TRUE(queue.push(OutputItem(makeAu(4, true)), pushTok));
+
+  test::FakeTransport transport;
+  transport.failOnSendCall(1);
+  EventRecorder recorder;
+  std::atomic<bool> abort{false};
+  std::atomic<bool> drain{false};
+  int keyFrameRequests = 0;
+  PipelineConfig cfg;
+  cfg.transportRetry = RetryPolicy{4, Duration{0}, Duration{0}, 1.0};
+
+  detail::StreamOutput out(
+      cfg, &transport, nullptr, nullptr, pushTok, abort, drain,
+      [&](PipelineEventType t, PipelineStage s, const Error& e, int a) {
+        recorder.record(PipelineEvent{t, s, e, a});
+      },
+      [](PipelineStage, const Error&) {},
+      [&] { ++keyFrameRequests; });
+
+  // 模拟 Pipeline 输出循环：逐项 write；重连成功后清空队列中残留旧项
+  auto pumpAll = [&]() -> bool {
+    while (auto item = queue.tryPop()) {
+      const auto end = std::chrono::steady_clock::now() + cfg.transportTimeout;
+      auto wr = out.write(*item, end);
+      if (out.consumeQueueFlushRequest()) {
+        while (auto old = queue.tryPop()) out.noteQueuedItemDropped(*old);
+      }
+      if (!wr) return false;
+    }
+    return true;
+  };
+
+  // 首次失败后重连成功：当前项、队列中残留的两个旧 IDR（seq=2/4）与非 IDR 全部丢弃
+  ASSERT_TRUE(pumpAll());
+  EXPECT_EQ(transport.reconnects(), 1);
+  EXPECT_EQ(keyFrameRequests, 1);
+  EXPECT_EQ(out.stats().droppedAu, 5u);
+  EXPECT_EQ(transport.packetCount(), 0u);
+  EXPECT_EQ(recorder.count(PipelineEventType::Recovered), 0);
+  EXPECT_EQ(out.stats().transportRecoveries, 0u);
+
+  // 重连后新到的非同步 AU 仍不得输出
+  ASSERT_TRUE(queue.push(OutputItem(makeAu(5, false)), pushTok));
+  ASSERT_TRUE(pumpAll());
+  EXPECT_EQ(out.stats().droppedAu, 6u);
+  EXPECT_EQ(transport.packetCount(), 0u);
+  EXPECT_EQ(recorder.count(PipelineEventType::Recovered), 0);
+
+  // 只有重连后新产生的同步 AU 完整发送成功才恢复
+  ASSERT_TRUE(queue.push(OutputItem(makeAu(6, true)), pushTok));
+  ASSERT_TRUE(pumpAll());
+  ASSERT_TRUE(recorder.contains(PipelineEventType::Recovered, PipelineStage::Transport));
+  const auto packets = transport.packets();
+  ASSERT_EQ(packets.size(), 1u);
+  ASSERT_EQ(packets[0].size(), 6u);
+  EXPECT_EQ(packets[0][4], 0x65);
+  EXPECT_EQ(packets[0][5], 6);
+  EXPECT_EQ(out.stats().transportRecoveries, 1u);
+  EXPECT_EQ(keyFrameRequests, 1);
+}
+
+TEST(PipelineRecoveryTest, StreamOutputTransportVerificationTimesOutWithoutSyncAu) {
+  BoundedQueue<OutputItem> queue(16, OverflowPolicy::Block);
+  StoppableThread tokenHolder([](const StopToken&) {});
+  const StopToken pushTok = tokenHolder.get_stop_token();
+
+  auto makeAu = [](std::uint64_t seq, bool idr) {
+    AccessUnit au;
+    au.time = MediaTime{static_cast<std::int64_t>(seq), 1, 30};
+    au.captureSequence = seq;
+    au.idr = idr;
+    au.selfContained = idr;
+    au.annexB = {0, 0, 0, 1, static_cast<std::uint8_t>(idr ? 0x65 : 0x41),
+                 static_cast<std::uint8_t>(seq & 0xFF)};
+    return au;
+  };
+
+  test::FakeTransport transport;
+  transport.failOnSendCall(1);  // 首次发送失败进入降级；之后 reconnect 均成功
+  EventRecorder recorder;
+  std::atomic<bool> abort{false};
+  std::atomic<bool> drain{false};
+  int keyFrameRequests = 0;
+  PipelineConfig cfg;
+  cfg.transportRetry = RetryPolicy{2, Duration{0}, Duration{0}, 1.0};
+  cfg.recoveryVerifyTimeout = Duration{25};
+
+  detail::StreamOutput out(
+      cfg, &transport, nullptr, nullptr, pushTok, abort, drain,
+      [&](PipelineEventType t, PipelineStage s, const Error& e, int a) {
+        recorder.record(PipelineEvent{t, s, e, a});
+      },
+      [&](PipelineStage s, const Error& e) {
+        recorder.record(PipelineEvent{PipelineEventType::Faulted, s, e, 0});
+      },
+      [&] { ++keyFrameRequests; });
+
+  auto pumpAll = [&]() -> bool {
+    while (auto item = queue.tryPop()) {
+      const auto end = std::chrono::steady_clock::now() + cfg.transportTimeout;
+      auto wr = out.write(*item, end);
+      if (out.consumeQueueFlushRequest()) {
+        while (auto old = queue.tryPop()) out.noteQueuedItemDropped(*old);
+      }
+      if (!wr) return false;
+    }
+    return true;
+  };
+
+  // 首次失败后重连成功进入验证期（seq=1 被丢弃），此后只到达同步 AU 也必须等待验证超时
+  ASSERT_TRUE(queue.push(OutputItem(makeAu(0, true)), pushTok));
+  ASSERT_TRUE(queue.push(OutputItem(makeAu(1, true)), pushTok));
+  ASSERT_TRUE(pumpAll());
+  EXPECT_EQ(transport.reconnects(), 1);
+  EXPECT_EQ(keyFrameRequests, 1);
+  EXPECT_EQ(recorder.count(PipelineEventType::Recovered), 0);
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(35));
+  ASSERT_TRUE(queue.push(OutputItem(makeAu(2, true)), pushTok));
+  ASSERT_TRUE(pumpAll());  // 验证超时：消耗同一预算，当前 AU 丢弃
+  EXPECT_EQ(transport.packetCount(), 0u);
+  EXPECT_EQ(recorder.count(PipelineEventType::Recovered), 0);
+
+  ASSERT_TRUE(queue.push(OutputItem(makeAu(3, true)), pushTok));
+  ASSERT_TRUE(pumpAll());  // 第二次重连成功，再次进入验证期
+  EXPECT_EQ(transport.reconnects(), 2);
+  EXPECT_EQ(keyFrameRequests, 2);
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(35));
+  ASSERT_TRUE(queue.push(OutputItem(makeAu(4, true)), pushTok));
+  EXPECT_FALSE(pumpAll());  // 再次超时且预算耗尽 → Faulted(Timeout)
+
+  EXPECT_EQ(recorder.count(PipelineEventType::StageError), 1);
+  EXPECT_EQ(recorder.count(PipelineEventType::RecoveryAttempt), 2);
+  EXPECT_EQ(recorder.count(PipelineEventType::RecoveryExhausted), 1);
+  EXPECT_EQ(recorder.count(PipelineEventType::Faulted), 1);
+  EXPECT_EQ(recorder.count(PipelineEventType::Recovered), 0);
+  EXPECT_EQ(out.stats().transportRecoveries, 0u);
+  EXPECT_EQ(out.stats().sentPackets, 0u);
+  auto ev = recorder.first(PipelineEventType::Faulted);
+  ASSERT_TRUE(ev.has_value());
+  EXPECT_EQ(ev->stage, PipelineStage::Transport);
+  EXPECT_EQ(ev->error.code, ErrorCode::Timeout);
+}
+
+TEST(PipelineRecoveryTest, TransportVerificationTimesOutWithoutSyncAu) {
+  auto source = std::make_unique<test::FakeSource>(64, 36, 500, Duration{1});
+  auto encoder = std::make_unique<test::FakeEncoder>();
+  encoder->setIgnoreKeyFrame(true);  // 重连后请求关键帧也不产出 IDR
+  auto transport = std::make_unique<test::FakeTransport>();
+  auto* txPtr = transport.get();
+  txPtr->failNextSends(1);  // 首包发送失败进入降级
+
+  EventRecorder recorder;
+  PipelineComponents comps;
+  comps.source = std::move(source);
+  comps.encoder = std::move(encoder);
+  comps.transport = std::move(transport);
+  comps.sink = std::make_shared<NullSink>();
+  PipelineConfig cfg;
+  cfg.frameTimeout = Duration{20};
+  cfg.rawPolicy = OverflowPolicy::Block;
+  cfg.encodedPolicy = OverflowPolicy::Block;
+  cfg.transportRetry = RetryPolicy{2, Duration{2}, Duration{5}, 2.0};
+  cfg.recoveryVerifyTimeout = Duration{30};
+  cfg.onEvent = recorder.callback();
+
+  Pipeline pipeline(std::move(comps), cfg);
+  ASSERT_TRUE(pipeline.start().has_value());
+  ASSERT_TRUE(waitFor([&] { return pipeline.state() == PipelineState::Faulted; }, 3000));
+  pipeline.stop();
+
+  EXPECT_EQ(txPtr->reconnects(), 2);
+  EXPECT_EQ(recorder.count(PipelineEventType::StageError), 1);
+  EXPECT_EQ(recorder.count(PipelineEventType::RecoveryAttempt), 2);
+  EXPECT_EQ(recorder.count(PipelineEventType::RecoveryExhausted), 1);
+  EXPECT_EQ(recorder.count(PipelineEventType::Faulted), 1);
+  EXPECT_EQ(recorder.count(PipelineEventType::Recovered), 0);
+  EXPECT_EQ(pipeline.stats().transportRecoveries, 0u);
+  EXPECT_EQ(pipeline.stats().sentPackets, 0u);
+  auto ev = recorder.first(PipelineEventType::Faulted);
+  ASSERT_TRUE(ev.has_value());
+  EXPECT_EQ(ev->stage, PipelineStage::Transport);
+  EXPECT_EQ(ev->error.code, ErrorCode::Timeout);
+}
+
+TEST(PipelineRecoveryTest, OversizedAccessUnitFaultsBeforeOutputQueue) {
+  auto source = std::make_unique<test::FakeSource>(64, 36, 10, Duration{1});
+  auto encoder = std::make_unique<test::FakeEncoder>();
+  encoder->setPaddingBytes(200);  // 使 AU 超过 64 字节上限
+  EventRecorder recorder;
+
+  PipelineComponents comps;
+  comps.source = std::move(source);
+  comps.encoder = std::move(encoder);
+  comps.sink = std::make_shared<NullSink>();
+  PipelineConfig cfg;
+  cfg.frameTimeout = Duration{20};
+  cfg.maxAccessUnitBytes = 64;
+  cfg.onEvent = recorder.callback();
+
+  Pipeline pipeline(std::move(comps), cfg);
+  ASSERT_TRUE(pipeline.start().has_value());
+  ASSERT_TRUE(waitFor([&] { return pipeline.state() == PipelineState::Faulted; }, 1500));
+  pipeline.stop();
+
+  EXPECT_EQ(pipeline.stats().encoded, 0u);
+  EXPECT_EQ(pipeline.stats().sentPackets, 0u);
+  EXPECT_GE(pipeline.stats().droppedAu, 1u);
+  auto ev = recorder.first(PipelineEventType::Faulted);
+  ASSERT_TRUE(ev.has_value());
+  EXPECT_EQ(ev->stage, PipelineStage::Encoder);
+  EXPECT_EQ(ev->error.code, ErrorCode::AccessUnitTooLarge);
+}
+
+TEST(PipelineRecoveryTest, DrainDuringTransportVerificationReportsIncompleteOutput) {
+  auto source = std::make_unique<test::FakeSource>(64, 36, 500, Duration{1});
+  auto encoder = std::make_unique<test::FakeEncoder>();
+  auto* encPtr = encoder.get();
+  encoder->setIgnoreKeyFrame(true);
+  auto transport = std::make_unique<test::FakeTransport>();
+  auto* txPtr = transport.get();
+  txPtr->failNextSends(1);
+  EventRecorder recorder;
+
+  PipelineComponents comps;
+  comps.source = std::move(source);
+  comps.encoder = std::move(encoder);
+  comps.transport = std::move(transport);
+  comps.sink = std::make_shared<NullSink>();
+  PipelineConfig cfg;
+  cfg.frameTimeout = Duration{20};
+  cfg.rawPolicy = OverflowPolicy::Block;
+  cfg.encodedPolicy = OverflowPolicy::Block;
+  cfg.transportRetry = RetryPolicy{2, Duration{2}, Duration{5}, 2.0};
+  cfg.recoveryVerifyTimeout = Duration{1000};
+  cfg.onEvent = recorder.callback();
+
+  Pipeline pipeline(std::move(comps), cfg);
+  ASSERT_TRUE(pipeline.start().has_value());
+  ASSERT_TRUE(waitFor([&] { return txPtr->reconnects() >= 1 && encPtr->keyFrameRequests() >= 1; }, 2000));
+
+  auto sr = pipeline.stop(StopMode::Drain, Duration{500});
+  ASSERT_FALSE(sr.has_value());
+  EXPECT_EQ(sr.error().code, ErrorCode::SendFailed);
+  EXPECT_EQ(pipeline.state(), PipelineState::Faulted);
+  EXPECT_EQ(txPtr->reconnects(), 1);  // 验证期 Drain 不得再发起重连
+  auto ev = recorder.first(PipelineEventType::Faulted);
+  ASSERT_TRUE(ev.has_value());
+  EXPECT_EQ(ev->stage, PipelineStage::Transport);
+  EXPECT_FALSE(detail::PipelineTestAccess::hasActiveThreads(pipeline));
+}
+
+TEST(PipelineRecoveryTest, EncoderVerificationTimesOutWithoutNewFrames) {
+  auto source = std::make_unique<test::FakeSource>(64, 36, 1);
+  auto encoder = std::make_unique<test::FakeEncoder>();
+  auto* encPtr = encoder.get();
+  encoder->failNextEncodes(1);  // 首次编码失败 → 重建成功进入验证期，但此后不再有新帧
+  EventRecorder recorder;
+
+  PipelineComponents comps;
+  comps.source = std::move(source);
+  comps.encoder = std::move(encoder);
+  comps.sink = std::make_shared<NullSink>();
+  PipelineConfig cfg;
+  cfg.frameTimeout = Duration{20};
+  cfg.encoderRetry = RetryPolicy{2, Duration{5}, Duration{10}, 2.0};
+  cfg.recoveryVerifyTimeout = Duration{40};
+  cfg.onEvent = recorder.callback();
+
+  Pipeline pipeline(std::move(comps), cfg);
+  ASSERT_TRUE(pipeline.start().has_value());
+  ASSERT_TRUE(waitFor([&] { return pipeline.state() == PipelineState::Faulted; }, 1500));
+  pipeline.stop();
+
+  EXPECT_EQ(pipeline.state(), PipelineState::Faulted);
+  EXPECT_EQ(encPtr->resets(), 2);  // 两次 reset 均成功但验证窗口内无 IDR → 同一预算耗尽
+  EXPECT_EQ(pipeline.stats().encoderRecoveries, 0u);
+  EXPECT_EQ(recorder.count(PipelineEventType::Recovered), 0);
+  EXPECT_EQ(recorder.count(PipelineEventType::RecoveryExhausted), 1);
+  auto ev = recorder.first(PipelineEventType::Faulted);
+  ASSERT_TRUE(ev.has_value());
+  EXPECT_EQ(ev->stage, PipelineStage::Encoder);
+  EXPECT_EQ(ev->error.code, ErrorCode::Timeout);
+}
+
+TEST(PipelineRecoveryTest, DrainWhileTransportDegradedReturnsIncompleteOutputError) {
+  auto source = std::make_unique<test::FakeSource>(64, 36, 30, Duration{2});
+  auto encoder = std::make_unique<test::FakeEncoder>();
+  auto transport = std::make_unique<test::FakeTransport>();
+  auto* txPtr = transport.get();
+  txPtr->failNextSends(1);  // 首次发送失败进入降级
+  EventRecorder recorder;
+
+  PipelineComponents comps;
+  comps.source = std::move(source);
+  comps.encoder = std::move(encoder);
+  comps.transport = std::move(transport);
+  comps.sink = std::make_shared<NullSink>();
+  PipelineConfig cfg;
+  cfg.frameTimeout = Duration{20};
+  cfg.rawPolicy = OverflowPolicy::Block;
+  cfg.encodedPolicy = OverflowPolicy::Block;
+  cfg.transportRetry = RetryPolicy{-1, Duration{5000}, Duration{5000}, 2.0};  // 降级退避远未到期
+  cfg.onEvent = recorder.callback();
+
+  Pipeline pipeline(std::move(comps), cfg);
+  ASSERT_TRUE(pipeline.start().has_value());
+  ASSERT_TRUE(waitFor([&] {
+    return recorder.contains(PipelineEventType::StageError, PipelineStage::Transport);
+  }));
+
+  // 降级期间 Drain：不发起重连，丢弃未输出数据并返回未完成输出错误
+  auto sr = pipeline.stop(StopMode::Drain, Duration{1000});
+  ASSERT_FALSE(sr.has_value());
+  EXPECT_EQ(sr.error().code, ErrorCode::SendFailed);
+  EXPECT_EQ(pipeline.state(), PipelineState::Faulted);
+  EXPECT_EQ(txPtr->reconnects(), 0);
+  EXPECT_GE(pipeline.stats().droppedAu, 1u);
+  auto ev = recorder.first(PipelineEventType::Faulted);
+  ASSERT_TRUE(ev.has_value());
+  EXPECT_EQ(ev->stage, PipelineStage::Transport);
+  EXPECT_FALSE(detail::PipelineTestAccess::hasActiveThreads(pipeline));
+}
+
+TEST(PipelineStartupTest, RequestStopBetweenStartStepsCancelsToStoppedWithoutFault) {
+  auto source = std::make_unique<test::FakeSource>(64, 36, 10);
+  auto* srcPtr = source.get();
+  EventRecorder recorder;
+
+  PipelineComponents comps;
+  comps.source = std::move(source);
+  comps.sink = std::make_shared<NullSink>();
+  PipelineConfig cfg;
+  cfg.onEvent = recorder.callback();
+
+  Pipeline pipeline(std::move(comps), cfg);
+
+  // 线程启动器在首次创建线程前暂停，制造 start() 正在执行的窗口
+  std::mutex gateMutex;
+  std::condition_variable gateCv;
+  bool entered = false;
+  bool release = false;
+  detail::PipelineTestAccess::setThreadLauncher(
+      pipeline, [&](std::function<void(const StopToken&)> body) {
+        {
+          std::unique_lock<std::mutex> lk(gateMutex);
+          if (!entered) {
+            entered = true;
+            gateCv.notify_all();
+            gateCv.wait(lk, [&] { return release; });
+          }
+        }
+        return StoppableThread(std::move(body));
+      });
+
+  Result<void> startResult = ok();
+  std::thread starter([&] { startResult = pipeline.start(); });
+  {
+    std::unique_lock<std::mutex> lk(gateMutex);
+    ASSERT_TRUE(gateCv.wait_for(lk, std::chrono::seconds(2), [&] { return entered; }));
+  }
+  pipeline.requestStop();
+  {
+    std::lock_guard<std::mutex> lk(gateMutex);
+    release = true;
+  }
+  gateCv.notify_all();
+  starter.join();
+
+  // 启动阶段取消：转为 Stopping→Stopped，不发布 Faulted，资源已回收
+  ASSERT_FALSE(startResult.has_value());
+  EXPECT_EQ(startResult.error().code, ErrorCode::Cancelled);
+  EXPECT_EQ(pipeline.state(), PipelineState::Stopped);
+  EXPECT_EQ(recorder.count(PipelineEventType::Faulted), 0);
+  EXPECT_EQ(srcPtr->stops(), 1);  // 已成功启动的源只停止一次
+  EXPECT_FALSE(detail::PipelineTestAccess::hasActiveThreads(pipeline));
 }
 
 TEST(PipelineErrorTest, SinkWriteFailureRetainsRootCauseAndCleansUp) {
